@@ -55,15 +55,19 @@ if not exist "frontend\dist\index.html" (
 )
 
 if not defined KOMA_PORT (
-    set "KOMA_PORT=7890"
-    .venv\Scripts\python.exe -c "import socket; probe = socket.socket(); probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1); probe.bind(('127.0.0.1', 7890))" >nul 2>nul
-    if errorlevel 1 (
-        echo [Notice] Port 7890 is unavailable. Trying port 17890...
-        set "KOMA_PORT=17890"
+    for /f "usebackq delims=" %%P in (`".venv\Scripts\python.exe" backend\server.py --host 127.0.0.1 --find-port`) do set "KOMA_PORT=%%P"
+    if not defined KOMA_PORT (
+        echo [ERROR] No available local port found ^(tried 7890 and 17890-17899^).
+        echo         Please set KOMA_PORT manually, e.g.: set KOMA_PORT=18080
+        pause
+        exit /b 1
+    )
+    if not "!KOMA_PORT!"=="7890" (
+        echo [Notice] Port 7890 is unavailable. Using port !KOMA_PORT!...
     )
 )
 
-echo [3/3] Starting Koma Workbench...
+echo [3/3] Starting Koma Workbench on http://127.0.0.1:%KOMA_PORT% ...
 echo       Tip: Keep this window open while using Koma. Press Ctrl+C to stop.
 echo.
 .venv\Scripts\python.exe backend\server.py --host 127.0.0.1 --open

@@ -23,8 +23,13 @@ if errorlevel 1 (
     )
 )
 
-echo Starting Koma in DEV mode (Backend :7890 + Vite HMR :5173)...
-start "Koma Backend" cmd /k ".venv\Scripts\python.exe backend\server.py --host 127.0.0.1 --port 7890 --reload"
+if not defined KOMA_PORT (
+    for /f "usebackq delims=" %%P in (`".venv\Scripts\python.exe" backend\server.py --host 127.0.0.1 --find-port`) do set "KOMA_PORT=%%P"
+    if not defined KOMA_PORT set "KOMA_PORT=7890"
+)
+
+echo Starting Koma in DEV mode (Backend :%KOMA_PORT% + Vite HMR :5173)...
+start "Koma Backend" cmd /k ".venv\Scripts\python.exe backend\server.py --host 127.0.0.1 --port %KOMA_PORT% --reload"
 cd frontend
 if not exist "node_modules" call npm install
 call npm run dev
