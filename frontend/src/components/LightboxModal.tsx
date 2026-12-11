@@ -1,6 +1,8 @@
 import {
   ArrowLeft,
   ArrowRight,
+  ArrowsIn,
+  ArrowsOut,
   ArrowSquareOut,
   Check,
   Code,
@@ -11,13 +13,16 @@ import {
   Heart,
   MagnifyingGlassMinus,
   MagnifyingGlassPlus,
+  Pause,
+  Play,
+  SidebarSimple,
   Sparkle,
   Star,
   Tag,
   Trash,
   X,
 } from '@phosphor-icons/react'
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, formatBytes } from '../api/client'
 import type { Album, Artifact, TagCategory } from '../types'
 
@@ -26,6 +31,7 @@ interface LightboxModalProps {
   artifacts: Artifact[]
   albums: Album[]
   categories: TagCategory[]
+  initialSlideshow?: boolean
   onClose: () => void
   onNavigate: (nextId: number) => void
   onUpdated: (art: Artifact) => void
@@ -36,11 +42,14 @@ interface LightboxModalProps {
   onNotify: (msg: string, kind?: 'success' | 'info' | 'error') => void
 }
 
+const SLIDESHOW_INTERVALS = [2, 3, 5, 8] as const
+
 export function LightboxModal({
   artifactId,
   artifacts,
   albums,
   categories,
+  initialSlideshow = false,
   onClose,
   onNavigate,
   onUpdated,
@@ -53,6 +62,18 @@ export function LightboxModal({
   const [detail, setDetail] = useState<Artifact | null>(null)
   const [loading, setLoading] = useState(false)
   const [zoomed, setZoomed] = useState(false)
+  const [immersive, setImmersive] = useState(false)
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false)
+  const [playing, setPlaying] = useState(false)
+  const [intervalSec, setIntervalSec] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('koma.slideshow.intervalSec'))
+      if (saved && SLIDESHOW_INTERVALS.includes(saved as (typeof SLIDESHOW_INTERVALS)[number])) return saved
+    } catch {
+      // ignore
+    }
+    return 3
+  })
   const [showRaw, setShowRaw] = useState(false)
   const [notesDraft, setNotesDraft] = useState('')
   const [customTagsDraft, setCustomTagsDraft] = useState('')
@@ -60,10 +81,98 @@ export function LightboxModal({
   const [extractPolarity, setExtractPolarity] = useState<'positive' | 'negative'>('positive')
   const [savingMeta, setSavingMeta] = useState(false)
   const [copiedField, setCopiedField] = useState<string | null>(null)
+  const modalRootRef = useRef<HTMLDivElement | null>(null)
+  const prevOpenRef = useRef(false)
 
   const currentIndex = artifacts.findIndex((a) => a.id === artifactId)
-  const prevArt = currentIndex > 0 ? artifacts[currentIndex - 1] : null
-  const nextArt = currentIndex >= 0 && currentIndex < artifacts.length - 1 ? artifacts[currentIndex + 1] : null
+  const prevArt =
+    currentIndex > 0
+      ? artifacts[currentIndex - 1]
+      : artifacts.length > 1 && (immersive || playing)
+        ? artifacts[artifacts.length - 1]
+        : null
+  const nextArt =
+    currentIndex >= 0 && currentIndex < artifacts.length - 1
+      ? artifacts[currentIndex + 1]
+      : artifacts.length > 1 && (immersive || playing)
+        ? artifacts[0]
+        : null
+
+  const toggleFullscreen = useCallback(async () => {
+    const el = modalRootRef.current
+    if (!el) return
+    try {
+      if (!document.fullscreenElement) {
+        setImmersive(true)
+        await el.requestFullscreen()
+      } else {
+        await document.exitFullscreen()
+      }
+    } catch {
+      // Fallback to viewport immersive mode if browser blocks fullscreen API
+      setImmersive((v) => !v)
+    }
+  }, [])
+
+  // Initialize slideshow / immersive state when modal opens, reset when closed
+  useEffect(() => {
+    const isOpen = artifactId != null
+    if (isOpen && !prevOpenRef.current) {
+      if (initialSlideshow) {
+        setImmersive(true)
+        setPlaying(artifacts.length > 1)
+      } else {
+        setImmersive(false)
+        setPlaying(false)
+      }
+    } else if (!isOpen && prevOpenRef.current) {
+      setPlaying(false)
+      setImmersive(false)
+      if (document.fullscreenElement) {
+        document.exitFullscreen().catch(() => {})
+      }
+    }
+    prevOpenRef.current = isOpen
+  }, [artifactId, initialSlideshow, artifacts.length])
+
+  // Sync native browser fullscreen state
+  useEffect(() => {
+    const onFsChange = () => {
+      const active = Boolean(document.fullscreenElement)
+      setIsNativeFullscreen(active)
+      if (active) setImmersive(true)
+    }
+    document.addEventListener('fullscreenchange', onFsChange)
+    return () => document.removeEventListener('fullscreenchange', onFsChange)
+  }, [])
+
+  // Persist slideshow interval
+  useEffect(() => {
+    try {
+      localStorage.setItem('koma.slideshow.intervalSec', String(intervalSec))
+    } catch {
+      // ignore
+    }
+  }, [intervalSec])
+
+  // Slideshow auto-advance timer
+  useEffect(() => {
+    if (!playing || artifactId == null || artifacts.length <= 1) return
+    const timer = window.setInterval(() => {
+      const idx = artifacts.findIndex((a) => a.id === artifactId)
+      if (idx < 0) return
+      const nextIdx = (idx + 1) % artifacts.length
+      onNavigate(artifacts[nextIdx].id)
+    }, intervalSec * 1000)
+    return () => window.clearInterval(timer)
+  }, [playing, artifactId, artifacts, intervalSec, onNavigate])
+
+  // Preload next image for instant zero-flash slideshow transitions
+  useEffect(() => {
+    if (!nextArt) return
+    const img = new Image()
+    img.src = nextArt.image_url
+  }, [nextArt])
 
   useEffect(() => {
     if (categories.length && !categories.some((c) => c.id === extractCatId)) {
@@ -106,13 +215,34 @@ export function LightboxModal({
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
         return
       }
-      if (e.key === 'Escape') onClose()
+      if (e.key === 'Escape') {
+        if (document.fullscreenElement) {
+          document.exitFullscreen().catch(() => {})
+        } else if (immersive) {
+          setPlaying(false)
+          setImmersive(false)
+        } else {
+          onClose()
+        }
+      }
       if (e.key === 'ArrowLeft' && prevArt) onNavigate(prevArt.id)
       if (e.key === 'ArrowRight' && nextArt) onNavigate(nextArt.id)
+      if (e.key === ' ' && artifacts.length > 1) {
+        e.preventDefault()
+        setPlaying((p) => !p)
+      }
+      if (e.key === 'f' || e.key === 'F') {
+        e.preventDefault()
+        toggleFullscreen()
+      }
+      if (e.key === 'i' || e.key === 'I') {
+        e.preventDefault()
+        setImmersive((v) => !v)
+      }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [artifactId, prevArt, nextArt, onClose, onNavigate])
+  }, [artifactId, prevArt, nextArt, artifacts.length, immersive, onClose, onNavigate, toggleFullscreen])
 
   if (artifactId == null) return null
 
@@ -188,23 +318,33 @@ export function LightboxModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ backgroundColor: 'var(--bg-overlay)', backdropFilter: 'blur(4px)' }}
-      onClick={onClose}
+      ref={modalRootRef}
+      className={`fixed inset-0 z-50 flex items-center justify-center ${immersive ? 'p-0' : 'p-4'}`}
+      style={{
+        backgroundColor: immersive ? '#09090b' : 'var(--bg-overlay)',
+        backdropFilter: immersive ? undefined : 'blur(4px)',
+      }}
+      onClick={() => {
+        if (!immersive) onClose()
+      }}
     >
       <div
-        className="w-full max-w-[1360px] h-[90vh] rounded-xl border overflow-hidden flex flex-col lg:flex-row"
+        className={
+          immersive
+            ? 'w-screen h-screen rounded-none border-0 overflow-hidden flex flex-col'
+            : 'w-full max-w-[1360px] h-[90vh] rounded-xl border overflow-hidden flex flex-col lg:flex-row'
+        }
         style={{
-          backgroundColor: 'var(--bg-canvas)',
+          backgroundColor: immersive ? '#09090b' : 'var(--bg-canvas)',
           borderColor: 'var(--border-strong)',
-          boxShadow: 'var(--shadow-lg)',
+          boxShadow: immersive ? undefined : 'var(--shadow-lg)',
         }}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Left: High-res Image Inspection Stage */}
         <div
           className="relative flex-1 min-h-[320px] flex items-center justify-center overflow-auto"
-          style={{ backgroundColor: 'var(--bg-input)' }}
+          style={{ backgroundColor: immersive ? '#09090b' : 'var(--bg-input)' }}
         >
           {detail && (
             <img
@@ -226,7 +366,7 @@ export function LightboxModal({
           )}
 
           {/* Top-left floating bar */}
-          <div className="absolute top-3 left-3 flex items-center gap-1.5">
+          <div className="absolute top-3 left-3 flex flex-wrap items-center gap-1.5 z-10">
             <button
               type="button"
               onClick={() => setZoomed((z) => !z)}
@@ -235,7 +375,58 @@ export function LightboxModal({
             >
               {zoomed ? <MagnifyingGlassMinus size={16} /> : <MagnifyingGlassPlus size={16} />}
             </button>
-            {detail && (
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              className="btn-secondary px-2 py-1.5 text-xs inline-flex items-center gap-1"
+              title="切换全屏 (F)"
+            >
+              {isNativeFullscreen ? <ArrowsIn size={15} /> : <ArrowsOut size={15} />}
+              <span className="hidden sm:inline">{isNativeFullscreen ? '退出全屏' : '全屏'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setImmersive((v) => !v)}
+              className="btn-secondary p-1.5"
+              title={immersive ? '显示右侧信息栏 (I)' : '隐藏右侧信息栏，纯图浏览 (I)'}
+            >
+              <SidebarSimple size={16} weight={immersive ? 'regular' : 'duotone'} />
+            </button>
+
+            {artifacts.length > 1 && (
+              <div
+                className="inline-flex items-center rounded-md border overflow-hidden"
+                style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setPlaying((p) => !p)}
+                  className="px-2.5 py-1.5 text-xs inline-flex items-center gap-1 font-medium transition-colors"
+                  style={{
+                    color: playing ? 'var(--tok-green)' : 'var(--text-primary)',
+                  }}
+                  title={playing ? '暂停幻灯片 (Space)' : '开始幻灯片播放 (Space)'}
+                >
+                  {playing ? <Pause size={14} weight="fill" /> : <Play size={14} weight="fill" />}
+                  <span>{playing ? '暂停' : '幻灯片'}</span>
+                </button>
+                <select
+                  value={intervalSec}
+                  onChange={(e) => setIntervalSec(Number(e.target.value))}
+                  className="bg-transparent border-l px-1.5 py-1.5 text-[11px] font-mono outline-none cursor-pointer"
+                  style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+                  title="幻灯片切换间隔"
+                >
+                  {SLIDESHOW_INTERVALS.map((sec) => (
+                    <option key={sec} value={sec} style={{ backgroundColor: 'var(--bg-surface)' }}>
+                      {sec}s
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {detail && !immersive && (
               <a
                 href={detail.image_url}
                 download={detail.file_name}
@@ -247,12 +438,45 @@ export function LightboxModal({
             )}
           </div>
 
+          {/* Top-right index & close button when in immersive mode */}
+          <div className="absolute top-3 right-3 flex items-center gap-1.5 z-10">
+            {currentIndex >= 0 && (
+              <span
+                className="px-2.5 py-1 rounded-md text-xs font-mono border"
+                style={{
+                  backgroundColor: 'color-mix(in srgb, var(--bg-surface) 85%, transparent)',
+                  borderColor: 'var(--border)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                {currentIndex + 1} / {artifacts.length}
+              </span>
+            )}
+            {immersive && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPlaying(false)
+                  if (document.fullscreenElement) {
+                    document.exitFullscreen().catch(() => {})
+                  }
+                  onClose()
+                }}
+                className="btn-secondary p-1.5"
+                title="关闭 (Esc)"
+                aria-label="关闭"
+              >
+                <X size={16} />
+              </button>
+            )}
+          </div>
+
           {/* Prev / Next Navigation */}
           {prevArt && (
             <button
               type="button"
               onClick={() => onNavigate(prevArt.id)}
-              className="btn-secondary absolute left-3 top-1/2 -translate-y-1/2 p-2 rounded-full"
+              className="btn-secondary absolute left-3 top-1/2 -translate-y-1/2 p-2 rounded-full z-10"
               title="上一张 (←)"
             >
               <ArrowLeft size={18} />
@@ -262,15 +486,47 @@ export function LightboxModal({
             <button
               type="button"
               onClick={() => onNavigate(nextArt.id)}
-              className="btn-secondary absolute right-3 top-1/2 -translate-y-1/2 p-2 rounded-full"
+              className="btn-secondary absolute right-3 top-1/2 -translate-y-1/2 p-2 rounded-full z-10"
               title="下一张 (→)"
             >
               <ArrowRight size={18} />
             </button>
           )}
+
+          {/* Bottom compact filmstrip in immersive mode */}
+          {immersive && artifacts.length > 1 && (
+            <div
+              className="absolute bottom-3 left-1/2 -translate-x-1/2 max-w-[92vw] px-2.5 py-1.5 rounded-lg border flex items-center gap-1.5 overflow-x-auto z-10"
+              style={{
+                backgroundColor: 'rgba(18, 18, 22, 0.82)',
+                borderColor: 'rgba(255, 255, 255, 0.14)',
+                backdropFilter: 'blur(8px)',
+              }}
+            >
+              {artifacts.slice(Math.max(0, currentIndex - 6), Math.min(artifacts.length, currentIndex + 7)).map((item) => {
+                const active = item.id === artifactId
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => onNavigate(item.id)}
+                    className="w-11 h-11 rounded overflow-hidden shrink-0 border-2 transition-all"
+                    style={{
+                      borderColor: active ? 'var(--tok-green)' : 'transparent',
+                      opacity: active ? 1 : 0.6,
+                    }}
+                    title={item.file_name}
+                  >
+                    <img src={item.thumb_url} alt={item.file_name} className="w-full h-full object-cover" />
+                  </button>
+                )
+              })}
+            </div>
+          )}
         </div>
 
         {/* Right: Structured Metadata & Actions Inspector */}
+        {!immersive && (
         <aside
           className="w-full lg:w-[430px] shrink-0 border-t lg:border-t-0 lg:border-l flex flex-col overflow-hidden"
           style={{
@@ -627,6 +883,7 @@ export function LightboxModal({
             </div>
           )}
         </aside>
+        )}
       </div>
     </div>
   )

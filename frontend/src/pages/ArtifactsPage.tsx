@@ -9,6 +9,7 @@ import {
   Images,
   MagnifyingGlass,
   Package,
+  Play,
   Sparkle,
   Star,
   Trash,
@@ -23,7 +24,7 @@ interface ArtifactsPageProps {
   albums: Album[]
   updatedArtifact: Artifact | null
   onRefreshAlbums: () => void
-  onOpenLightbox: (artifact: Artifact, list: Artifact[]) => void
+  onOpenLightbox: (artifact: Artifact, list: Artifact[], options?: { slideshow?: boolean }) => void
   onReuseInStudio: (artifact: Artifact) => void
   onRefreshSystem: () => void
   onNotify: (msg: string, kind?: 'success' | 'info' | 'error') => void
@@ -530,6 +531,20 @@ export function ArtifactsPage({
             </div>
 
             <div className="flex items-center gap-1.5">
+              {items.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const firstSelected = items.find((it) => selectedIds.has(it.id))
+                    onOpenLightbox(firstSelected || items[0], items, { slideshow: true })
+                  }}
+                  className="btn-secondary px-2.5 py-1 text-xs inline-flex items-center gap-1"
+                  title="全屏幻灯片浏览当前列表"
+                >
+                  <Play size={13} weight="fill" style={{ color: 'var(--tok-green)' }} />
+                  <span>幻灯片</span>
+                </button>
+              )}
               {/* Density Switch */}
               <div
                 className="inline-flex rounded-md border p-0.5 text-[11px]"

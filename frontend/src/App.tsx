@@ -45,6 +45,7 @@ export default function App() {
   // Shared Lightbox state
   const [lightboxId, setLightboxId] = useState<number | null>(null)
   const [lightboxList, setLightboxList] = useState<Artifact[]>([])
+  const [lightboxSlideshow, setLightboxSlideshow] = useState(false)
 
   const tagLookup = useMemo(() => {
     const map = new Map<string, PromptTag>()
@@ -268,8 +269,9 @@ export default function App() {
             albums={albums}
             updatedArtifact={lastUpdatedArtifact}
             onRefreshAlbums={loadTagData}
-            onOpenLightbox={(art, list) => {
+            onOpenLightbox={(art, list, opts) => {
               setLightboxList(list)
+              setLightboxSlideshow(Boolean(opts?.slideshow))
               setLightboxId(art.id)
             }}
             onReuseInStudio={handleReuseArtifactInStudio}
@@ -312,7 +314,11 @@ export default function App() {
         artifacts={lightboxList}
         albums={albums}
         categories={categories}
-        onClose={() => setLightboxId(null)}
+        initialSlideshow={lightboxSlideshow}
+        onClose={() => {
+          setLightboxId(null)
+          setLightboxSlideshow(false)
+        }}
         onNavigate={(id) => setLightboxId(id)}
         onUpdated={(art) => {
           setLastUpdatedArtifact(art)
