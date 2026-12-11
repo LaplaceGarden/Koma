@@ -10,9 +10,16 @@ import {
   Trash,
   X,
 } from '@phosphor-icons/react'
-import { useState, type KeyboardEvent } from 'react'
-import { composePromptString, lookupPromptTag, parseRawPromptToChips } from '../api/client'
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { api, composePromptString, lookupPromptTag, parseRawPromptToChips } from '../api/client'
 import type { ColorToken, PromptTag, PromptTagChip } from '../types'
+
+interface DictSuggestion {
+  tag: string
+  zh: string
+  zh_all: string
+  rank: number
+}
 
 interface PromptRibbonProps {
   title: string
@@ -52,6 +59,10 @@ export function PromptRibbon({
 }: PromptRibbonProps) {
   const [inputValue, setInputValue] = useState('')
   const [internalRaw, setInternalRaw] = useState<string | null>(null)
+  const [suggestions, setSuggestions] = useState<DictSuggestion[]>([])
+  const [activeSugIdx, setActiveSugIdx] = useState(-1)
+  const [dropdownOpen, setDropdownOpen] = useState(false)
+  const searchReqRef = useRef(0)
 
   const isControlledRaw = onRawOverrideChange !== undefined
   const activeRaw = isControlledRaw ? (rawOverride ?? null) : internalRaw
@@ -63,6 +74,89 @@ export function PromptRibbon({
   }
 
   const fallbackColor: ColorToken = polarity === 'negative' ? 'red' : 'cyan'
+
+  useEffect(() => {
+    const q = inputValue.trim()
+    if (!q || q.includes(',')) {
+      setSuggestions([])
+      setActiveSugIdx(-1)
+      setDropdownOpen(false)
+      return
+    }
+    const reqId = ++searchReqRef.current
+    const qLower = q.toLowerCase()
+    // Collect immediate matches from user's own curated tag library first
+    const localHits: DictSuggestion[] = []
+    const localSeen = new Set<string>()
+    for (const tag of tagLookup.values()) {
+      const k = tag.text.toLowerCase()
+      if (localSeen.has(k)) continue
+      if (
+        k.includes(qLower) ||
+        (tag.label_zh && tag.label_zh.toLowerCase().includes(qLower))
+      ) {
+        localSeen.add(k)
+        localHits.push({
+          tag: tag.text,
+          zh: tag.label_zh || '',
+          zh_all: tag.label_zh || '',
+          rank: -1,
+        })
+      }
+      if (localHits.length >= 6) break
+    }
+    if (localHits.length > 0) {
+      setSuggestions(localHits)
+      setActiveSugIdx(0)
+      setDropdownOpen(true)
+    }
+
+    const timer = window.setTimeout(() => {
+      api
+        .searchTagDict(q, 12)
+        .then((res) => {
+          if (searchReqRef.current !== reqId) return
+          const merged = [...localHits]
+          for (const item of res) {
+            if (!localSeen.has(item.tag.toLowerCase())) {
+              merged.push(item)
+              localSeen.add(item.tag.toLowerCase())
+            }
+            if (merged.length >= 12) break
+          }
+          setSuggestions(merged)
+          setActiveSugIdx(merged.length > 0 ? 0 : -1)
+          setDropdownOpen(merged.length > 0)
+        })
+        .catch(() => {
+          if (searchReqRef.current !== reqId) return
+          setSuggestions(localHits)
+          setDropdownOpen(localHits.length > 0)
+        })
+    }, 90)
+    return () => window.clearTimeout(timer)
+  }, [inputValue, tagLookup])
+
+  const insertSuggestion = (sug: DictSuggestion) => {
+    const existingKeys = new Set(chips.map((c) => c.text.toLowerCase()))
+    if (!existingKeys.has(sug.tag.toLowerCase())) {
+      const libMatch = lookupPromptTag(tagLookup, sug.tag, polarity)
+      onChange([
+        ...chips,
+        {
+          text: sug.tag,
+          weight: libMatch?.default_weight ?? 1.0,
+          muted: false,
+          label_zh: libMatch?.label_zh || sug.zh,
+          color_token: libMatch?.color_token,
+        },
+      ])
+    }
+    setInputValue('')
+    setSuggestions([])
+    setActiveSugIdx(-1)
+    setDropdownOpen(false)
+  }
 
   const addFromInput = () => {
     const trimmed = inputValue.trim()
@@ -79,9 +173,35 @@ export function PromptRibbon({
     }
     onChange(merged)
     setInputValue('')
+    setSuggestions([])
+    setActiveSugIdx(-1)
+    setDropdownOpen(false)
   }
 
   const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (dropdownOpen && suggestions.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault()
+        setActiveSugIdx((prev) => (prev + 1) % suggestions.length)
+        return
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault()
+        setActiveSugIdx((prev) => (prev <= 0 ? suggestions.length - 1 : prev - 1))
+        return
+      }
+      if ((e.key === 'Enter' || e.key === 'Tab') && activeSugIdx >= 0 && activeSugIdx < suggestions.length) {
+        e.preventDefault()
+        insertSuggestion(suggestions[activeSugIdx])
+        return
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        setDropdownOpen(false)
+        setActiveSugIdx(-1)
+        return
+      }
+    }
     if (e.key === 'Enter' || e.key === ',') {
       e.preventDefault()
       addFromInput()
@@ -224,6 +344,10 @@ export function PromptRibbon({
             return (
               <div
                 key={`${chip.text}-${idx}`}
+                onContextMenu={(e) => {
+                  e.preventDefault()
+                  removeChip(idx)
+                }}
                 className={`group tok-pill ${COLOR_CLASS[tok] || 'tok-cyan'} inline-flex items-center gap-1 rounded px-2 py-1 text-xs transition-opacity`}
                 style={{
                   opacity: chip.muted ? 0.42 : 1,
@@ -234,7 +358,11 @@ export function PromptRibbon({
                   type="button"
                   onClick={() => toggleMute(idx)}
                   className="inline-flex items-center gap-1 text-left focus:outline-none"
-                  title={chip.muted ? '点击重新启用该标签' : '点击临时禁用（不删除，方便对比抽卡）'}
+                  title={
+                    chip.muted
+                      ? '左键重新启用 · 右键直接移除'
+                      : '左键临时禁用（方便对比） · 右键直接移除'
+                  }
                 >
                   <span
                     className={`font-mono mono-scaled font-medium ${chip.muted ? 'line-through' : ''}`}
@@ -342,17 +470,60 @@ export function PromptRibbon({
             )
           })}
 
-          {/* Inline quick tag input */}
-          <input
-            type="text"
-            value={inputValue}
-            onChange={(e) => setInputValue(e.target.value)}
-            onKeyDown={handleKeyDown}
-            onBlur={addFromInput}
-            placeholder={placeholder || '输入标签按回车添加...'}
-            className="flex-1 min-w-[130px] bg-transparent border-0 outline-none text-xs font-mono px-1.5 py-0.5"
-            style={{ color: 'var(--text-primary)' }}
-          />
+          {/* Inline quick tag input with offline bilingual dictionary autocomplete */}
+          <div className="relative flex-1 min-w-[150px]">
+            <input
+              type="text"
+              value={inputValue}
+              onChange={(e) => setInputValue(e.target.value)}
+              onKeyDown={handleKeyDown}
+              onFocus={() => {
+                if (suggestions.length > 0) setDropdownOpen(true)
+              }}
+              onBlur={() => {
+                setDropdownOpen(false)
+                addFromInput()
+              }}
+              placeholder={placeholder || '输入英文或中文搜词（如 逆光 / backli），回车添加...'}
+              className="w-full bg-transparent border-0 outline-none text-xs font-mono px-1.5 py-0.5"
+              style={{ color: 'var(--text-primary)' }}
+            />
+            {dropdownOpen && suggestions.length > 0 && (
+              <div
+                className="absolute left-0 top-full mt-1.5 z-50 w-72 max-w-[85vw] max-h-60 overflow-y-auto rounded-md border shadow-xl py-1"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  borderColor: 'var(--border-strong)',
+                }}
+              >
+                {suggestions.map((sug, i) => {
+                  const isActive = i === activeSugIdx
+                  return (
+                    <button
+                      key={`${sug.tag}-${sug.rank}`}
+                      type="button"
+                      onMouseDown={(e) => {
+                        e.preventDefault()
+                        insertSuggestion(sug)
+                      }}
+                      onMouseEnter={() => setActiveSugIdx(i)}
+                      className="w-full px-2.5 py-1.5 text-left flex items-center justify-between gap-2 text-xs transition-colors"
+                      style={{
+                        backgroundColor: isActive ? 'var(--bg-surface-hover)' : 'transparent',
+                      }}
+                    >
+                      <span className="font-mono font-medium truncate" style={{ color: 'var(--text-primary)' }}>
+                        {sug.tag}
+                      </span>
+                      <span className="text-[11px] truncate shrink-0 max-w-[48%]" style={{ color: 'var(--text-muted)' }}>
+                        {sug.zh}
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>

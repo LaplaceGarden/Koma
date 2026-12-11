@@ -5,9 +5,11 @@ import re
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel
 
 from ..db import db_session, utc_now
 from ..metadata_parser import parse_weighted_prompt_tags
+from ..tag_dict import tag_dictionary
 from ..schemas import (
     BatchImportTagsRequest,
     CategoryCreate,
@@ -41,6 +43,32 @@ def _serialize_preset(row: Any) -> dict[str, Any]:
         "created_at": d["created_at"],
         "updated_at": d["updated_at"],
     }
+
+
+# ---------- Offline Local Dictionary (Danbooru EN <-> ZH) ----------
+
+class DictLookupRequest(BaseModel):
+    texts: list[str]
+
+
+@router.get("/dict/status")
+def dict_status() -> dict[str, Any]:
+    return tag_dictionary.status()
+
+
+@router.get("/dict/search")
+def dict_search(q: str = "", limit: int = Query(default=15, ge=1, le=50)) -> list[dict[str, Any]]:
+    return tag_dictionary.search(q, limit=limit)
+
+
+@router.post("/dict/lookup")
+def dict_lookup(payload: DictLookupRequest) -> dict[str, str]:
+    return tag_dictionary.lookup_batch(payload.texts[:500])
+
+
+@router.post("/dict/reload")
+def dict_reload() -> dict[str, Any]:
+    return tag_dictionary.reload()
 
 
 # ---------- Categories CRUD ----------
@@ -222,6 +250,7 @@ def create_tag(payload: TagCreate) -> dict[str, Any]:
         ).fetchone()
         if dup:
             raise HTTPException(status_code=409, detail=f"标签 '{text}' 在该极性下已存在")
+        label_zh = payload.label_zh.strip() or tag_dictionary.lookup(text)
         cur = conn.execute(
             """
             INSERT INTO prompt_tags
@@ -231,7 +260,7 @@ def create_tag(payload: TagCreate) -> dict[str, Any]:
             (
                 payload.category_id,
                 text,
-                payload.label_zh.strip(),
+                label_zh,
                 payload.polarity,
                 round(float(payload.default_weight), 2),
                 payload.model_hint,
@@ -338,15 +367,17 @@ def batch_import_tags(payload: BatchImportTagsRequest) -> dict[str, Any]:
             if exists:
                 skipped += 1
                 continue
+            auto_zh = tag_dictionary.lookup(item["text"])
             cur = conn.execute(
                 """
                 INSERT INTO prompt_tags
                 (category_id, text, label_zh, polarity, default_weight, model_hint, notes, is_favorite, use_count, created_at, updated_at)
-                VALUES (?, ?, '', ?, ?, ?, '', 0, 0, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, '', 0, 0, ?, ?)
                 """,
                 (
                     payload.category_id,
                     item["text"],
+                    auto_zh,
                     payload.polarity,
                     item["weight"],
                     payload.model_hint,
@@ -444,6 +475,7 @@ def import_library(payload: TagLibraryImportPayload) -> dict[str, Any]:
             hint = t.get("model_hint", "both")
             if hint not in ("both", "illustrious", "anima"):
                 hint = "both"
+            imported_zh = str(t.get("label_zh", "")).strip() or tag_dictionary.lookup(text)
             conn.execute(
                 """
                 INSERT INTO prompt_tags
@@ -453,7 +485,7 @@ def import_library(payload: TagLibraryImportPayload) -> dict[str, Any]:
                 (
                     cat_id,
                     text,
-                    str(t.get("label_zh", "")),
+                    imported_zh,
                     polarity,
                     float(t.get("default_weight", 1.0)),
                     hint,

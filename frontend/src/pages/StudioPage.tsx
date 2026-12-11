@@ -459,6 +459,22 @@ export function StudioPage({
     }
   }
 
+  const deleteLibraryTag = async (tag: PromptTag) => {
+    try {
+      await api.deleteTag(tag.id)
+      const key = tag.text.toLowerCase()
+      if (tag.polarity === 'negative') {
+        setNegativeTags((prev) => prev.filter((c) => c.text.toLowerCase() !== key))
+      } else {
+        setPositiveTags((prev) => prev.filter((c) => c.text.toLowerCase() !== key))
+      }
+      onRefreshTags()
+      onNotify(`已删除标签 "${tag.text}"`, 'info')
+    } catch (err) {
+      onNotify((err as Error).message, 'error')
+    }
+  }
+
   const saveQuickTagToLibrary = async (text: string, polarity: 'positive' | 'negative') => {
     const targetCat =
       categories.find((c) => (polarity === 'negative' ? c.slug === 'negative' : c.slug === 'quality')) ||
@@ -709,6 +725,7 @@ export function StudioPage({
               activePositiveTexts={activePositiveSet}
               activeNegativeTexts={activeNegativeSet}
               onToggleTag={toggleLibraryTag}
+              onDeleteTag={deleteLibraryTag}
               onOpenTagManager={onOpenTagManager}
             />
           ) : leftTab === 'workflows' ? (

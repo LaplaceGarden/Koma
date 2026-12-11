@@ -11,6 +11,8 @@ DATA_DIR = Path(os.environ.get("KOMA_DATA_DIR", str(PROJECT_ROOT / "data"))).res
 DB_PATH = DATA_DIR / "koma.db"
 DEFAULT_OUTPUT_DIR = DATA_DIR / "outputs"
 THUMB_CACHE_DIR = DATA_DIR / ".cache" / "thumbs"
+DICT_DIR = DATA_DIR / "dict"
+BUILTIN_DICT_DIR = BACKEND_DIR / "app" / "assets" / "dict"
 FRONTEND_DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}

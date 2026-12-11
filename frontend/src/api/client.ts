@@ -203,6 +203,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  getTagDictStatus: () =>
+    request<{ loaded: boolean; entry_count: number; files: string[]; dict_dir: string }>('/api/tags/dict/status'),
+  searchTagDict: (q: string, limit = 12) =>
+    request<Array<{ tag: string; zh: string; zh_all: string; rank: number }>>(
+      `/api/tags/dict/search?q=${encodeURIComponent(q)}&limit=${limit}`,
+    ),
+  lookupTagDict: (texts: string[]) =>
+    request<Record<string, string>>('/api/tags/dict/lookup', {
+      method: 'POST',
+      body: JSON.stringify({ texts }),
+    }),
 
   // Presets
   getPresets: () => request<PromptPreset[]>('/api/tags/presets'),

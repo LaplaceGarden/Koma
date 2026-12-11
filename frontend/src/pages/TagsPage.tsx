@@ -247,7 +247,6 @@ export function TagsPage({
   }
 
   const deleteTagItem = async (t: PromptTag) => {
-    if (!window.confirm(`确认删除标签 "${t.text}"？`)) return
     try {
       await api.deleteTag(t.id)
       setSelectedTagIds((prev) => {
@@ -598,6 +597,11 @@ export function TagsPage({
                 return (
                   <div
                     key={t.id}
+                    onContextMenu={(e) => {
+                      e.preventDefault()
+                      deleteTagItem(t)
+                    }}
+                    title="右键直接删除该标签"
                     className={`rounded-lg border p-3 flex flex-col justify-between gap-2 transition-colors ${
                       isChecked ? 'tok-pill ' + (COLOR_CLASS[t.color_token] || 'tok-cyan') : ''
                     }`}

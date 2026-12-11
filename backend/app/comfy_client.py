@@ -8,6 +8,7 @@ import re
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Awaitable
+from urllib.parse import urlparse
 
 import httpx
 
@@ -322,10 +323,16 @@ class ComfyUIClient:
 
     def __init__(self, base_url: str) -> None:
         self.base_url = base_url.rstrip("/")
+        host = (urlparse(self.base_url).hostname or "").lower()
+        # Bypass system HTTP/HTTPS proxy (e.g. Clash) for local ComfyUI endpoints
+        self._trust_env = host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+
+    def _client(self, timeout: float) -> httpx.AsyncClient:
+        return httpx.AsyncClient(timeout=timeout, trust_env=self._trust_env)
 
     async def check_health(self, timeout: float = 2.5) -> dict[str, Any]:
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with self._client(timeout=timeout) as client:
                 resp = await client.get(f"{self.base_url}/system_stats")
                 if resp.status_code == 200:
                     return {"connected": True, "url": self.base_url, "system_stats": resp.json()}
@@ -335,7 +342,7 @@ class ComfyUIClient:
 
     async def free_memory(self, unload_models: bool = True, free_memory: bool = True) -> dict[str, Any]:
         """Ask ComfyUI to immediately unload cached checkpoints/UNET/CLIP/VAE from GPU VRAM & RAM."""
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with self._client(timeout=10.0) as client:
             resp = await client.post(
                 f"{self.base_url}/free",
                 json={"unload_models": unload_models, "free_memory": free_memory},
@@ -344,7 +351,7 @@ class ComfyUIClient:
             return {"ok": True, "unload_models": unload_models, "free_memory": free_memory}
 
     async def interrupt(self) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with self._client(timeout=5.0) as client:
             resp = await client.post(f"{self.base_url}/interrupt")
             resp.raise_for_status()
             return {"ok": True}
@@ -371,7 +378,7 @@ class ComfyUIClient:
             "schedulers": ["normal", "karras", "exponential", "sgm_uniform", "simple", "beta"],
         }
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with self._client(timeout=5.0) as client:
                 # Query individual lightweight node definitions instead of huge full /object_info dump
                 node_queries = [
                     ("CheckpointLoaderSimple", "ckpt_name", "checkpoints"),
@@ -537,7 +544,7 @@ class ComfyUIClient:
         return graph
 
     async def _submit_prompt_http(self, workflow: dict[str, Any], client_id: str) -> str:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with self._client(timeout=30.0) as client:
             resp = await client.post(
                 f"{self.base_url}/prompt",
                 json={"prompt": workflow, "client_id": client_id},
@@ -570,7 +577,10 @@ class ComfyUIClient:
         try:
             import websockets
 
-            async with websockets.connect(ws_url, max_size=2**22, open_timeout=5.0) as ws:
+            ws_kwargs: dict[str, Any] = {"max_size": 2**22, "open_timeout": 5.0}
+            if not self._trust_env:
+                ws_kwargs["proxy"] = None
+            async with websockets.connect(ws_url, **ws_kwargs) as ws:
                 prompt_id = await self._submit_prompt_http(workflow, client_id)
                 while True:
                     raw_msg = await asyncio.wait_for(ws.recv(), timeout=300.0)
@@ -605,7 +615,7 @@ class ComfyUIClient:
                 prompt_id = await self._submit_prompt_http(workflow, client_id)
 
         # 2. Fetch /history/{prompt_id}, check execution status for errors, and filter temp previews
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with self._client(timeout=30.0) as client:
             for _ in range(180 if not ws_finished else 12):
                 hresp = await client.get(f"{self.base_url}/history/{prompt_id}")
                 if hresp.status_code == 200:
@@ -657,7 +667,7 @@ class ComfyUIClient:
             "subfolder": str(img_ref.get("subfolder", "") or ""),
             "type": img_ref.get("type", "output"),
         }
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with self._client(timeout=60.0) as client:
             resp = await client.get(f"{self.base_url}/view", params=params)
             resp.raise_for_status()
             resolved_dest.parent.mkdir(parents=True, exist_ok=True)
