@@ -24,6 +24,7 @@ export interface UserPreferences {
   fontMono: FontMonoId
   fontSize: number
   monoScale: number
+  disableContextMenu: boolean
 }
 
 export interface ComfyWorkflowNodeSummary {

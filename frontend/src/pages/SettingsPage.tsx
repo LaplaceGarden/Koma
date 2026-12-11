@@ -484,7 +484,59 @@ export function SettingsPage({
           </div>
         </section>
 
-        {/* SECTION 3: Windows ComfyUI Workflow Quick Guide */}
+        {/* SECTION 3: Interaction Preferences */}
+        <section className="surface-card p-4 space-y-3">
+          <div>
+            <h2 className="text-sm font-semibold m-0 flex items-center gap-2">
+              <Sliders size={17} style={{ color: 'var(--tok-orange)' }} />
+              <span>交互与操作习惯</span>
+            </h2>
+            <p className="text-xs m-0 mt-0.5" style={{ color: 'var(--text-muted)' }}>
+              控制全局右键菜单等工作台交互行为。
+            </p>
+          </div>
+
+          <div
+            className="p-3.5 rounded-lg border flex flex-wrap items-center justify-between gap-3"
+            style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
+          >
+            <div className="space-y-0.5 min-w-0">
+              <div className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
+                禁用全局浏览器右键菜单
+              </div>
+              <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                开启后在页面任意位置右键不会弹出浏览器默认菜单（不影响右键直接删除标签）；需要检查元素或右键复制/另存为时可临时关闭。
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={prefs.disableContextMenu}
+              onClick={() => {
+                const next = !prefs.disableContextMenu
+                onUpdatePrefs({ disableContextMenu: next })
+                onNotify(next ? '已禁用全局浏览器右键菜单' : '已恢复浏览器默认右键菜单', 'info')
+              }}
+              className="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors"
+              style={{
+                backgroundColor: prefs.disableContextMenu
+                  ? 'var(--tok-green)'
+                  : 'var(--bg-surface-hover)',
+                borderColor: prefs.disableContextMenu ? 'var(--tok-green)' : 'var(--border-strong)',
+              }}
+            >
+              <span
+                className="inline-block h-4 w-4 rounded-full transition-transform"
+                style={{
+                  backgroundColor: '#ffffff',
+                  transform: prefs.disableContextMenu ? 'translateX(22px)' : 'translateX(3px)',
+                }}
+              />
+            </button>
+          </div>
+        </section>
+
+        {/* SECTION 4: Windows ComfyUI Workflow Quick Guide */}
         <section className="surface-card p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>

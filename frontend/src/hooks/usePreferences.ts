@@ -13,6 +13,7 @@ export const DEFAULT_PREFS: UserPreferences = {
   fontMono: 'jetbrains',
   fontSize: 14,
   monoScale: 100,
+  disableContextMenu: true,
 }
 
 function loadLocalPrefs(): UserPreferences {
@@ -25,6 +26,10 @@ function loadLocalPrefs(): UserPreferences {
         ...parsed,
         fontSize: Math.max(12, Math.min(18, Number(parsed.fontSize) || 14)),
         monoScale: Math.max(85, Math.min(125, Number(parsed.monoScale) || 100)),
+        disableContextMenu:
+          typeof parsed.disableContextMenu === 'boolean'
+            ? parsed.disableContextMenu
+            : DEFAULT_PREFS.disableContextMenu,
       }
     }
     const legacy = localStorage.getItem('koma-theme')
@@ -71,10 +76,21 @@ export function usePreferences() {
           ui_font_mono: prefs.fontMono,
           ui_font_size: String(prefs.fontSize),
           ui_mono_scale: String(prefs.monoScale),
+          ui_disable_context_menu: String(prefs.disableContextMenu),
         })
         .catch(() => {})
     }, 350)
   }, [prefs])
+
+  // Globally disable browser native right-click context menu when enabled
+  useEffect(() => {
+    if (!prefs.disableContextMenu) return
+    const handleContextMenu = (e: MouseEvent) => {
+      e.preventDefault()
+    }
+    window.addEventListener('contextmenu', handleContextMenu)
+    return () => window.removeEventListener('contextmenu', handleContextMenu)
+  }, [prefs.disableContextMenu])
 
   // On initial mount, hydrate from SQLite settings if no local override existed
   useEffect(() => {
@@ -91,6 +107,10 @@ export function usePreferences() {
             fontMono: (s.ui_font_mono as FontMonoId) || DEFAULT_PREFS.fontMono,
             fontSize: Math.max(12, Math.min(18, Number(s.ui_font_size) || 14)),
             monoScale: Math.max(85, Math.min(125, Number(s.ui_mono_scale) || 100)),
+            disableContextMenu:
+              s.ui_disable_context_menu !== undefined
+                ? s.ui_disable_context_menu !== 'false'
+                : DEFAULT_PREFS.disableContextMenu,
           })
         }
       })

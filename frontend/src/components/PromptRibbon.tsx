@@ -329,7 +329,7 @@ export function PromptRibbon({
         </div>
       ) : (
         <div
-          className="rounded-md border p-2 min-h-[54px] flex flex-wrap items-center gap-1.5 content-start"
+          className="relative rounded-md border p-2 min-h-[54px] flex flex-wrap items-center gap-1.5 content-start"
           style={{
             backgroundColor: 'var(--bg-input)',
             borderColor: 'var(--border-subtle)',
@@ -471,59 +471,57 @@ export function PromptRibbon({
           })}
 
           {/* Inline quick tag input with offline bilingual dictionary autocomplete */}
-          <div className="relative flex-1 min-w-[150px]">
-            <input
-              type="text"
-              value={inputValue}
-              onChange={(e) => setInputValue(e.target.value)}
-              onKeyDown={handleKeyDown}
-              onFocus={() => {
-                if (suggestions.length > 0) setDropdownOpen(true)
+          <input
+            type="text"
+            value={inputValue}
+            onChange={(e) => setInputValue(e.target.value)}
+            onKeyDown={handleKeyDown}
+            onFocus={() => {
+              if (suggestions.length > 0) setDropdownOpen(true)
+            }}
+            onBlur={() => {
+              setDropdownOpen(false)
+              addFromInput()
+            }}
+            placeholder={placeholder || '输入英文或中文搜词（如 逆光 / backli），回车添加...'}
+            className="flex-1 min-w-[150px] bg-transparent border-0 outline-none text-xs font-mono px-1.5 py-0.5"
+            style={{ color: 'var(--text-primary)' }}
+          />
+          {dropdownOpen && suggestions.length > 0 && (
+            <div
+              className="absolute left-0 right-0 top-full mt-1.5 z-50 max-h-64 overflow-y-auto rounded-md border shadow-xl py-1"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--border-strong)',
               }}
-              onBlur={() => {
-                setDropdownOpen(false)
-                addFromInput()
-              }}
-              placeholder={placeholder || '输入英文或中文搜词（如 逆光 / backli），回车添加...'}
-              className="w-full bg-transparent border-0 outline-none text-xs font-mono px-1.5 py-0.5"
-              style={{ color: 'var(--text-primary)' }}
-            />
-            {dropdownOpen && suggestions.length > 0 && (
-              <div
-                className="absolute left-0 top-full mt-1.5 z-50 w-72 max-w-[85vw] max-h-60 overflow-y-auto rounded-md border shadow-xl py-1"
-                style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  borderColor: 'var(--border-strong)',
-                }}
-              >
-                {suggestions.map((sug, i) => {
-                  const isActive = i === activeSugIdx
-                  return (
-                    <button
-                      key={`${sug.tag}-${sug.rank}`}
-                      type="button"
-                      onMouseDown={(e) => {
-                        e.preventDefault()
-                        insertSuggestion(sug)
-                      }}
-                      onMouseEnter={() => setActiveSugIdx(i)}
-                      className="w-full px-2.5 py-1.5 text-left flex items-center justify-between gap-2 text-xs transition-colors"
-                      style={{
-                        backgroundColor: isActive ? 'var(--bg-surface-hover)' : 'transparent',
-                      }}
-                    >
-                      <span className="font-mono font-medium truncate" style={{ color: 'var(--text-primary)' }}>
-                        {sug.tag}
-                      </span>
-                      <span className="text-[11px] truncate shrink-0 max-w-[48%]" style={{ color: 'var(--text-muted)' }}>
-                        {sug.zh}
-                      </span>
-                    </button>
-                  )
-                })}
-              </div>
-            )}
-          </div>
+            >
+              {suggestions.map((sug, i) => {
+                const isActive = i === activeSugIdx
+                return (
+                  <button
+                    key={`${sug.tag}-${sug.rank}`}
+                    type="button"
+                    onMouseDown={(e) => {
+                      e.preventDefault()
+                      insertSuggestion(sug)
+                    }}
+                    onMouseEnter={() => setActiveSugIdx(i)}
+                    className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-3 text-xs transition-colors"
+                    style={{
+                      backgroundColor: isActive ? 'var(--bg-surface-hover)' : 'transparent',
+                    }}
+                  >
+                    <span className="font-mono font-medium truncate" style={{ color: 'var(--text-primary)' }}>
+                      {sug.tag}
+                    </span>
+                    <span className="text-[11px] truncate shrink-0 max-w-[45%]" style={{ color: 'var(--text-muted)' }}>
+                      {sug.zh}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
         </div>
       )}
     </div>

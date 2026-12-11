@@ -37,6 +37,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "ui_font_mono": "jetbrains",
     "ui_font_size": "14",
     "ui_mono_scale": "100",
+    "ui_disable_context_menu": "true",
 }
 
 
