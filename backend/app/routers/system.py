@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, HTTPException
 
 from ..comfy_client import ComfyUIClient
+from ..config import DEFAULT_SETTINGS
 from ..db import db_session, get_settings, set_setting, utc_now
 from ..schemas import (
     DedupeRequest,
@@ -67,24 +70,51 @@ def read_settings() -> dict[str, str]:
     return get_settings()
 
 
+ALLOWED_SETTING_KEYS = set(DEFAULT_SETTINGS.keys())
+
+
+def _validate_comfyui_url(raw_url: str) -> str:
+    url = raw_url.strip().rstrip("/")
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(status_code=400, detail="ComfyUI 地址必须是合法的 http:// 或 https:// URL")
+    return url
+
+
 @router.patch("/settings")
-def update_settings(payload: SettingsUpdate) -> dict[str, str]:
+async def update_settings(payload: SettingsUpdate) -> dict[str, str]:
+    new_folder_id: Optional[int] = None
     with db_session() as conn:
-        for k, v in payload.settings.items():
-            set_setting(k, str(v), conn)
-            # If user sets comfyui_output_dir and it exists, automatically mount it as a zero-copy watched folder!
-            if k == "comfyui_output_dir" and str(v).strip():
-                p = Path(str(v).strip())
+        for k, raw_v in payload.settings.items():
+            if k not in ALLOWED_SETTING_KEYS:
+                raise HTTPException(status_code=400, detail=f"不支持的配置项: {k}")
+            v = str(raw_v)
+            if k == "comfyui_url":
+                v = _validate_comfyui_url(v)
+            elif k == "engine_mode" and v not in ("auto", "comfyui", "sandbox"):
+                raise HTTPException(status_code=400, detail="engine_mode 必须是 auto / comfyui / sandbox")
+            set_setting(k, v, conn)
+            if k == "comfyui_output_dir" and v.strip():
+                p = Path(v.strip()).expanduser()
                 if p.exists() and p.is_dir():
                     norm = str(p.resolve())
-                    conn.execute(
-                        """
-                        INSERT OR IGNORE INTO watched_folders (name, path, is_default, enabled, created_at)
-                        VALUES (?, ?, 0, 1, ?)
-                        """,
-                        ("ComfyUI 输出目录 (零拷贝挂载)", norm, utc_now()),
-                    )
-        return get_settings(conn)
+                    existing_wf = conn.execute("SELECT id FROM watched_folders WHERE path = ?", (norm,)).fetchone()
+                    if existing_wf:
+                        new_folder_id = int(existing_wf["id"])
+                    else:
+                        cur = conn.execute(
+                            """
+                            INSERT INTO watched_folders (name, path, is_default, enabled, created_at)
+                            VALUES (?, ?, 0, 1, ?)
+                            """,
+                            ("ComfyUI 输出目录 (零拷贝挂载)", norm, utc_now()),
+                        )
+                        new_folder_id = int(cur.lastrowid)
+        updated = get_settings(conn)
+
+    if new_folder_id is not None:
+        asyncio.create_task(asyncio.to_thread(scan_watched_folders, new_folder_id))
+    return updated
 
 
 @router.post("/comfyui/free")
@@ -153,14 +183,30 @@ def remove_watched_folder(folder_id: int) -> dict[str, Any]:
             raise HTTPException(status_code=404, detail="目录不存在")
         if row["is_default"]:
             raise HTTPException(status_code=400, detail="不能移除默认输出目录")
-        # Only remove DB index records — NEVER delete the user's original files on disk!
-        conn.execute("DELETE FROM artifacts WHERE folder_id = ?", (folder_id,))
+        # Preserve artifacts that carry user-curated metadata (favorites/ratings/albums/notes/tags)
+        preserved = conn.execute(
+            """
+            UPDATE artifacts SET folder_id = NULL, updated_at = ?
+            WHERE folder_id = ? AND (
+                is_favorite = 1 OR rating > 0 OR album_id IS NOT NULL
+                OR notes != '' OR custom_tags_json != '[]'
+            )
+            """,
+            (utc_now(), folder_id),
+        ).rowcount
+        # Remove only uncurated index entries; NEVER delete user's original files on disk
+        removed_index = conn.execute("DELETE FROM artifacts WHERE folder_id = ?", (folder_id,)).rowcount
         conn.execute("DELETE FROM watched_folders WHERE id = ?", (folder_id,))
-        return {"ok": True, "deleted_id": folder_id}
+        return {
+            "ok": True,
+            "deleted_id": folder_id,
+            "preserved_curated": int(preserved),
+            "removed_index": int(removed_index),
+        }
 
 
 @router.post("/folders/scan")
-def trigger_folder_scan(folder_id: int | None = None) -> dict[str, Any]:
+def trigger_folder_scan(folder_id: Optional[int] = None) -> dict[str, Any]:
     return scan_watched_folders(folder_id=folder_id)
 
 

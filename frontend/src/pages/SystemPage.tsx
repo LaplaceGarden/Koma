@@ -18,6 +18,7 @@ import type { DuplicateGroup, StorageStats, SystemStatus, WatchedFolder } from '
 interface SystemPageProps {
   status: SystemStatus | null
   onRefreshStatus: () => void
+  onSettingsSaved?: () => void
   onFreeVram: () => void
   freeingVram: boolean
   onNotify: (msg: string, kind?: 'success' | 'info' | 'error') => void
@@ -26,6 +27,7 @@ interface SystemPageProps {
 export function SystemPage({
   status,
   onRefreshStatus,
+  onSettingsSaved,
   onFreeVram,
   freeingVram,
   onNotify,
@@ -86,8 +88,9 @@ export function SystemPage({
       })
       setSettings(updated)
       onRefreshStatus()
+      onSettingsSaved?.()
       await loadAll()
-      onNotify('引擎与缓存配置已保存', 'success')
+      onNotify('引擎与缓存配置已保存（如有新挂载目录将在后台自动扫描）', 'success')
     } catch (err) {
       onNotify((err as Error).message, 'error')
     } finally {
@@ -113,12 +116,18 @@ export function SystemPage({
   }
 
   const removeWatchedFolder = async (folder: WatchedFolder) => {
-    if (!window.confirm(`移除目录「${folder.name}」的监听索引？（不会删除硬盘上的原图文件）`)) return
+    if (
+      !window.confirm(
+        `移除目录「${folder.name}」的监听索引？\n· 硬盘原图文件完好保留\n· 已收藏/评分/加备注/归图集的产物记录会自动保留`,
+      )
+    )
+      return
     try {
-      await api.removeFolder(folder.id)
+      const res = await api.removeFolder(folder.id)
       await loadAll()
       onRefreshStatus()
-      onNotify('已移除监听索引（本地文件完好保留）', 'info')
+      const preservedNote = res.preserved_curated ? `（已保留 ${res.preserved_curated} 条含收藏/评分/备注的记录）` : ''
+      onNotify(`已移除监听索引，本地文件完好保留${preservedNote}`, 'info')
     } catch (err) {
       onNotify((err as Error).message, 'error')
     }
@@ -149,8 +158,13 @@ export function SystemPage({
       const res = await api.runDedupe({ mode, keep_strategy: 'favorited_or_oldest' })
       if (res.errors?.length) {
         onNotify(`完成 ${res.processed_files} 个，部分提示：${res.errors[0]}`, 'info')
+      } else if (mode === 'trash') {
+        onNotify(
+          `已将 ${res.processed_files} 个重复副本移入回收站（清空回收站后可释放 ${formatBytes(res.trashed_bytes || 0)}）`,
+          'success',
+        )
       } else {
-        onNotify(`去重完成：处理 ${res.processed_files} 个副本，节省 ${formatBytes(res.freed_bytes)}`, 'success')
+        onNotify(`去重完成：处理 ${res.processed_files} 个副本，已释放 ${formatBytes(res.freed_bytes)}`, 'success')
       }
       await loadAll()
       onRefreshStatus()

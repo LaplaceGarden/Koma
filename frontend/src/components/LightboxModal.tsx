@@ -32,6 +32,7 @@ interface LightboxModalProps {
   onDeleted: (id: number) => void
   onReuseInStudio: (art: Artifact) => void
   onWorkflowExtracted?: () => void
+  onTagsExtracted?: () => void
   onNotify: (msg: string, kind?: 'success' | 'info' | 'error') => void
 }
 
@@ -46,6 +47,7 @@ export function LightboxModal({
   onDeleted,
   onReuseInStudio,
   onWorkflowExtracted,
+  onTagsExtracted,
   onNotify,
 }: LightboxModalProps) {
   const [detail, setDetail] = useState<Artifact | null>(null)
@@ -162,6 +164,7 @@ export function LightboxModal({
         polarity: extractPolarity,
         model_hint: detail.model_arch.startsWith('anima') ? 'anima' : detail.model_arch === 'illustrious' ? 'illustrious' : 'both',
       })
+      onTagsExtracted?.()
       onNotify(`已提取 ${res.created} 个新标签入库（跳过已有 ${res.skipped} 个）`, 'success')
     } catch (err) {
       onNotify((err as Error).message, 'error')

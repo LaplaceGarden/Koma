@@ -265,11 +265,13 @@ def run_all_tests() -> None:
                 time.sleep(0.15)
             assert png_art_id is not None
 
-            # Extract workflow from Artifact directly
+            # Extract workflow from Artifact directly (verify Anima Sandbox graph is 100% valid ComfyUI!)
             extracted_wf = client.post(f"/api/workflows/from-artifact/{png_art_id}").json()
-            assert extracted_wf["node_count"] >= 5
-            assert extracted_wf["bindings"].get("sampler_node") == "5"
-            assert extracted_wf["bindings"].get("positive_node") == "2"
+            assert extracted_wf["node_count"] >= 8
+            node_classes = {n["class_type"] for n in extracted_wf["nodes"]}
+            assert {"UNETLoader", "CLIPLoader", "VAELoader", "KSampler", "VAEDecode", "SaveImage"} <= node_classes
+            assert extracted_wf["bindings"].get("sampler_node") is not None
+            assert extracted_wf["bindings"].get("positive_node") is not None
 
             # Import workflow directly via multipart .png upload
             png_art = client.get(f"/api/artifacts/{png_art_id}").json()
@@ -281,6 +283,10 @@ def run_all_tests() -> None:
                 )
             assert imp_r.status_code == 200 and imp_r.json()["saved"] is True
             imp_wf_id = imp_r.json()["workflow"]["id"]
+            pos_nid = imp_r.json()["workflow"]["bindings"]["positive_node"]
+            neg_nid = imp_r.json()["workflow"]["bindings"]["negative_node"]
+            samp_nid = imp_r.json()["workflow"]["bindings"]["sampler_node"]
+            lat_nid = imp_r.json()["workflow"]["bindings"]["latent_node"]
 
             # Verify smart node binding injection preserves custom nodes and injects new prompt/seed/steps/cfg!
             prev_wf = client.post(
@@ -294,19 +300,141 @@ def run_all_tests() -> None:
                     "cfg": 5.5,
                     "width": 832,
                     "height": 1216,
-                    "seed": 999888,
+                    "seed": "1084729384723984123",  # 64-bit ComfyUI seed!
                 },
             )
             assert prev_wf.status_code == 200, prev_wf.text
             injected = prev_wf.json()["workflow"]
-            assert "sunset:1.2" in injected["2"]["inputs"]["text"]
-            assert injected["3"]["inputs"]["text"] == "blurry"
-            assert injected["5"]["inputs"]["seed"] == 999888
-            assert injected["5"]["inputs"]["steps"] == 30
-            assert injected["4"]["inputs"]["width"] == 832
+            assert "(sunset:1.2)" in injected[pos_nid]["inputs"]["text"]
+            assert injected[neg_nid]["inputs"]["text"] == "blurry"
+            assert injected[samp_nid]["inputs"]["seed"] == 1084729384723984123
+            assert injected[samp_nid]["inputs"]["steps"] == 30
+            assert injected[lat_nid]["inputs"]["width"] == 832
+
+            # Verify explicit "" ("不覆盖") keeps workflow's original positive prompt untouched!
+            no_ov = client.post(
+                "/api/generate/preview-workflow",
+                json={
+                    "model_arch": "custom",
+                    "workflow_id": imp_wf_id,
+                    "workflow_bindings": {"positive_node": ""},
+                    "positive_tags": [{"text": "should_not_inject", "weight": 1.0, "muted": False}],
+                },
+            )
+            assert no_ov.status_code == 200, no_ov.text
+            assert "should_not_inject" not in no_ov.json()["workflow"][pos_nid]["inputs"]["text"]
+
+            # Verify custom arch with no workflow selected returns 400 (no silent Illustrious fallback)
+            empty_custom = client.post(
+                "/api/generate",
+                json={"model_arch": "custom", "positive_tags": [{"text": "1girl", "weight": 1.0, "muted": False}]},
+            )
+            assert empty_custom.status_code == 400
 
             assert client.delete(f"/api/workflows/{imp_wf_id}").status_code == 200
-            print("[PASS] 6. ComfyUI Workflow Library (PNG/JSON import, UI-format check, smart node injection) verified")
+            print("[PASS] 6. ComfyUI Workflow Library (PNG/JSON import, 64-bit seed, smart bindings & no-override) verified")
+
+            # 7. Code Review Regression Suite (P0 Security, Chinese WebP EXIF, Parser Weights, 409 Renames, Curated Folder Preserve)
+            # 7a. Cross-origin write guard (403) & settings whitelist + URL validation (400)
+            csrf_r = client.post(
+                "/api/system/folders/scan",
+                headers={"Origin": "https://evil.example.com"},
+            )
+            assert csrf_r.status_code == 403, f"Expected 403 for cross-origin POST, got {csrf_r.status_code}"
+            assert client.patch("/api/system/settings", json={"settings": {"unknown_key": "1"}}).status_code == 400
+            assert client.patch("/api/system/settings", json={"settings": {"comfyui_url": "file:///etc/passwd"}}).status_code == 400
+
+            # 7b. Exact weight formatting & nested parentheses preservation
+            from app.metadata_parser import compose_prompt_string, parse_weighted_prompt_tags
+
+            assert compose_prompt_string([{"text": "silver hair", "weight": 1.2}, {"text": "masterpiece", "weight": 2.0}]) == "(silver hair:1.2), (masterpiece:2)"
+            parsed_nested = parse_weighted_prompt_tags("((masterpiece)), watercolor (medium), (glowing eyes:1.25)")
+            by_name = {x["text"]: x["weight"] for x in parsed_nested}
+            assert by_name["masterpiece"] == 1.21
+            assert by_name["watercolor (medium)"] == 1.0
+            assert by_name["glowing eyes"] == 1.25
+
+            # 7c. Native typed placeholder substitution in custom ComfyUI JSON
+            typed_prev = client.post(
+                "/api/generate/preview-workflow",
+                json={
+                    "model_arch": "custom",
+                    "custom_workflow_json": '{"1":{"class_type":"KSampler","inputs":{"steps":"{{steps}}","cfg":"{{cfg}}","seed":"{{seed}}"}}}',
+                    "positive_tags": [{"text": "1girl", "weight": 1.0, "muted": False}],
+                    "steps": 24,
+                    "cfg": 5.5,
+                    "seed": "1084729384723984123",
+                },
+            )
+            assert typed_prev.status_code == 200, typed_prev.text
+            ks_in = typed_prev.json()["workflow"]["1"]["inputs"]
+            assert ks_in["steps"] == 24 and isinstance(ks_in["steps"], int)
+            assert ks_in["cfg"] == 5.5 and isinstance(ks_in["cfg"], float)
+            assert ks_in["seed"] == 1084729384723984123 and isinstance(ks_in["seed"], int)
+
+            # 7d. Chinese prompt + ComfyUI workflow preserved losslessly after PNG -> WebP conversion (no '????')
+            r_cn = client.post(
+                "/api/generate",
+                json={
+                    "engine": "sandbox",
+                    "model_arch": "anima",
+                    "positive_tags": [{"text": "1girl", "weight": 1.0, "muted": False}],
+                    "natural_prompt": "樱花飘落的东京雨夜，银发少女微笑",
+                    "steps": 10,
+                    "cfg": 5.0,
+                    "width": 512,
+                    "height": 512,
+                    "seed": "987654321098765432",
+                },
+            )
+            cn_job_id = r_cn.json()["id"]
+            cn_art_id = None
+            for _ in range(40):
+                jobs = client.get("/api/generate/jobs?limit=5").json()
+                match = next((j for j in jobs if j["id"] == cn_job_id), None)
+                if match and match["status"] == "completed":
+                    cn_art_id = match["artifact_ids"][0]
+                    break
+                time.sleep(0.15)
+            assert cn_art_id is not None
+
+            # Verify cancelling completed job returns 409
+            assert client.post(f"/api/generate/jobs/{cn_job_id}/cancel").status_code == 409
+
+            opt_cn = client.post(
+                "/api/artifacts/batch",
+                json={"ids": [cn_art_id], "action": "convert_webp", "webp_lossless": False, "webp_quality": 90},
+            )
+            assert opt_cn.status_code == 200 and opt_cn.json()["affected"] == 1
+            cn_art = client.get(f"/api/artifacts/{cn_art_id}").json()
+            cn_disk_meta = extract_image_metadata(Path(cn_art["file_path"]))
+            assert "樱花飘落的东京雨夜" in cn_disk_meta["prompt"], f"Chinese metadata corrupted: {cn_disk_meta['prompt']}"
+            assert cn_disk_meta["seed"] == "987654321098765432"
+            assert "UNETLoader" in cn_disk_meta["raw_metadata"]
+
+            # 7e. Rename conflict on preset & workflow returns 409 instead of 500
+            presets = client.get("/api/tags/presets").json()
+            assert len(presets) >= 2
+            assert client.patch(f"/api/tags/presets/{presets[1]['id']}", json={"name": presets[0]["name"]}).status_code == 409
+            wfs_now = client.get("/api/workflows").json()
+            assert len(wfs_now) >= 2
+            assert client.patch(f"/api/workflows/{wfs_now[1]['id']}", json={"name": wfs_now[0]["name"]}).status_code == 409
+
+            # 7f. Removing watched folder preserves user-curated (favorited) artifact!
+            curated_dir = TEST_DATA_DIR / "curated_watch"
+            curated_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(cn_art["file_path"], curated_dir / "keep_me.webp")
+            f_add = client.post("/api/system/folders", json={"name": "测试挂载", "path": str(curated_dir)}).json()
+            f_arts = client.get(f"/api/artifacts?folder_id={f_add['id']}").json()["items"]
+            assert len(f_arts) == 1
+            curated_aid = f_arts[0]["id"]
+            client.patch(f"/api/artifacts/{curated_aid}", json={"is_favorite": True, "notes": "珍藏原图"})
+            rem_res = client.delete(f"/api/system/folders/{f_add['id']}").json()
+            assert rem_res["preserved_curated"] == 1
+            kept = client.get(f"/api/artifacts/{curated_aid}")
+            assert kept.status_code == 200 and kept.json()["notes"] == "珍藏原图"
+
+            print("[PASS] 7. Code review P0/P1/P2/P3 regression tests all verified")
 
         print("\nALL BACKEND TESTS PASSED!")
     finally:

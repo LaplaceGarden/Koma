@@ -11,7 +11,6 @@ DATA_DIR = Path(os.environ.get("KOMA_DATA_DIR", str(PROJECT_ROOT / "data"))).res
 DB_PATH = DATA_DIR / "koma.db"
 DEFAULT_OUTPUT_DIR = DATA_DIR / "outputs"
 THUMB_CACHE_DIR = DATA_DIR / ".cache" / "thumbs"
-TRASH_DIR = DATA_DIR / ".trash"
 FRONTEND_DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
@@ -43,4 +42,3 @@ def ensure_dirs() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     DEFAULT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     THUMB_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    TRASH_DIR.mkdir(parents=True, exist_ok=True)

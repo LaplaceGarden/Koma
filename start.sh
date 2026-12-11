@@ -15,7 +15,7 @@ fi
 
 if [ ! -f "frontend/dist/index.html" ]; then
   echo "[2.5/3] Building frontend bundle..."
-  (cd frontend && [ -d node_modules ] || npm install && npm run build)
+  (cd frontend && { [ -d node_modules ] || npm install; } && npm run build)
 fi
 
 echo "[3/3] Starting Koma Workbench on http://127.0.0.1:7890 ..."

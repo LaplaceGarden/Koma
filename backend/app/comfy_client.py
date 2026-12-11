@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import os
+import re
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Awaitable
@@ -10,6 +12,10 @@ from typing import Any, Callable, Awaitable
 import httpx
 
 from .schemas import GenerateRequest
+
+_PLACEHOLDER_RE = re.compile(
+    r"\{\{(positive|negative|seed|steps|cfg|width|height|sampler|scheduler|denoise)\}\}"
+)
 
 
 def _node_title(nid: str, node: dict[str, Any]) -> str:
@@ -208,6 +214,24 @@ def inspect_comfy_workflow(raw_data: Any) -> dict[str, Any]:
     }
 
 
+def _substitute_placeholders(obj: Any, typed_values: dict[str, Any]) -> Any:
+    """
+    Type-safe recursive placeholder substitution:
+    - Exact match like "{{steps}}" becomes native int 28 (not string "28").
+    - Embedded match inside a longer string uses single-pass regex (no double replacement).
+    """
+    if isinstance(obj, dict):
+        return {k: _substitute_placeholders(v, typed_values) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_substitute_placeholders(v, typed_values) for v in obj]
+    if isinstance(obj, str) and "{{" in obj:
+        exact = _PLACEHOLDER_RE.fullmatch(obj)
+        if exact:
+            return typed_values[exact.group(1)]
+        return _PLACEHOLDER_RE.sub(lambda m: str(typed_values[m.group(1)]), obj)
+    return obj
+
+
 def apply_workflow_bindings(
     base_workflow: dict[str, Any],
     bindings: dict[str, Any],
@@ -217,27 +241,19 @@ def apply_workflow_bindings(
     seed: int,
 ) -> dict[str, Any]:
     """Inject Koma's prompt tags & sampling params cleanly into any user ComfyUI API workflow."""
-    # First support optional {{placeholder}} syntax if present in serialized graph
-    raw_str = json.dumps(base_workflow, ensure_ascii=False)
-    if "{{" in raw_str:
-        replacements = {
-            "{{positive}}": json.dumps(positive_prompt, ensure_ascii=False)[1:-1],
-            "{{negative}}": json.dumps(negative_prompt, ensure_ascii=False)[1:-1],
-            "{{seed}}": str(seed),
-            "{{steps}}": str(req.steps),
-            "{{cfg}}": str(req.cfg),
-            "{{width}}": str(req.width),
-            "{{height}}": str(req.height),
-            "{{sampler}}": req.sampler,
-            "{{scheduler}}": req.scheduler,
-            "{{denoise}}": str(req.denoise),
-        }
-        for k, v in replacements.items():
-            raw_str = raw_str.replace(k, v)
-        graph = json.loads(raw_str)
-    else:
-        graph = copy.deepcopy(base_workflow)
-
+    typed_values: dict[str, Any] = {
+        "positive": positive_prompt,
+        "negative": negative_prompt,
+        "seed": int(seed),
+        "steps": int(req.steps),
+        "cfg": float(req.cfg),
+        "width": int(req.width),
+        "height": int(req.height),
+        "sampler": req.sampler,
+        "scheduler": req.scheduler,
+        "denoise": float(req.denoise),
+    }
+    graph = _substitute_placeholders(copy.deepcopy(base_workflow), typed_values)
     b = bindings or {}
 
     pos_id = b.get("positive_node")
@@ -396,23 +412,13 @@ class ComfyUIClient:
         seed: int,
     ) -> dict[str, Any]:
         """Build a valid ComfyUI API graph for Illustrious-XL, Anima, or Custom Workflow."""
-        if req.model_arch == "custom" and req.custom_workflow_json:
-            raw = req.custom_workflow_json
-            replacements = {
-                "{{positive}}": json.dumps(positive_prompt, ensure_ascii=False)[1:-1],
-                "{{negative}}": json.dumps(negative_prompt, ensure_ascii=False)[1:-1],
-                "{{seed}}": str(seed),
-                "{{steps}}": str(req.steps),
-                "{{cfg}}": str(req.cfg),
-                "{{width}}": str(req.width),
-                "{{height}}": str(req.height),
-                "{{sampler}}": req.sampler,
-                "{{scheduler}}": req.scheduler,
-                "{{denoise}}": str(req.denoise),
-            }
-            for k, v in replacements.items():
-                raw = raw.replace(k, v)
-            return json.loads(raw)
+        if req.model_arch == "custom":
+            if not req.custom_workflow_json:
+                raise ValueError("请先在「ComfyUI 工作流」面板中选择或导入一个工作流。")
+            inspected = inspect_comfy_workflow(req.custom_workflow_json)
+            return apply_workflow_bindings(
+                inspected["workflow"], inspected["bindings"], req, positive_prompt, negative_prompt, seed
+            )
 
         graph: dict[str, Any] = {}
         next_id = 1
@@ -530,15 +536,7 @@ class ComfyUIClient:
         }
         return graph
 
-    async def execute_prompt(
-        self,
-        workflow: dict[str, Any],
-        on_progress: Callable[[int, int, str], Awaitable[None]] | None = None,
-    ) -> dict[str, Any]:
-        """Submit prompt to ComfyUI, track progress & active node via WebSocket (or polling fallback), and return output image refs."""
-        client_id = str(uuid.uuid4())
-        ws_url = self.base_url.replace("http://", "ws://").replace("https://", "wss://") + f"/ws?clientId={client_id}"
-
+    async def _submit_prompt_http(self, workflow: dict[str, Any], client_id: str) -> str:
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.post(
                 f"{self.base_url}/prompt",
@@ -549,18 +547,35 @@ class ComfyUIClient:
             prompt_id = resp.json().get("prompt_id")
             if not prompt_id:
                 raise RuntimeError("ComfyUI 未返回 prompt_id")
+            return str(prompt_id)
 
-        # Try WebSocket live step + executing node tracking first
+    async def execute_prompt(
+        self,
+        workflow: dict[str, Any],
+        on_progress: Callable[[int, int, str], Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
+        """
+        Connect WebSocket BEFORE submitting POST /prompt so fast Turbo or cached runs never race
+        and stall waiting for missed completion events; inspect /history status for errors and
+        filter out PreviewImage temp files when real output images exist.
+        """
+        client_id = str(uuid.uuid4())
+        ws_url = self.base_url.replace("http://", "ws://").replace("https://", "wss://") + f"/ws?clientId={client_id}"
+
+        prompt_id: str | None = None
         ws_finished = False
         current_node_label = ""
+
+        # 1. Connect WebSocket first, THEN POST /prompt
         try:
             import websockets
 
-            async with websockets.connect(ws_url, max_size=2**22) as ws:
+            async with websockets.connect(ws_url, max_size=2**22, open_timeout=5.0) as ws:
+                prompt_id = await self._submit_prompt_http(workflow, client_id)
                 while True:
                     raw_msg = await asyncio.wait_for(ws.recv(), timeout=300.0)
                     if isinstance(raw_msg, bytes):
-                        continue  # Ignore binary preview frames to save RAM
+                        continue
                     msg = json.loads(raw_msg)
                     mtype = msg.get("type")
                     mdata = msg.get("data", {}) or {}
@@ -580,36 +595,71 @@ class ComfyUIClient:
                             await on_progress(val, mx, current_node_label or "KSampler")
                     elif mtype == "execution_error" and mdata.get("prompt_id") == prompt_id:
                         raise RuntimeError(f"ComfyUI 执行出错: {mdata.get('exception_message', '未知错误')}")
-        except RuntimeError:
+                    elif mtype == "execution_interrupted" and mdata.get("prompt_id") == prompt_id:
+                        raise asyncio.CancelledError("ComfyUI 任务被中断")
+        except (RuntimeError, asyncio.CancelledError):
             raise
         except Exception:
             ws_finished = False
+            if prompt_id is None:
+                prompt_id = await self._submit_prompt_http(workflow, client_id)
 
-        # Fetch history (polling briefly if WS wasn't available)
+        # 2. Fetch /history/{prompt_id}, check execution status for errors, and filter temp previews
         async with httpx.AsyncClient(timeout=30.0) as client:
-            for _ in range(180 if not ws_finished else 10):
+            for _ in range(180 if not ws_finished else 12):
                 hresp = await client.get(f"{self.base_url}/history/{prompt_id}")
                 if hresp.status_code == 200:
                     history = hresp.json()
                     if prompt_id in history:
                         entry = history[prompt_id]
-                        images: list[dict[str, Any]] = []
+                        status_obj = entry.get("status") or {}
+                        if status_obj.get("status_str") == "error":
+                            err_msg = "ComfyUI 工作流执行失败"
+                            for msg_item in status_obj.get("messages") or []:
+                                if isinstance(msg_item, list) and len(msg_item) >= 2 and msg_item[0] == "execution_error":
+                                    detail = msg_item[1] if isinstance(msg_item[1], dict) else {}
+                                    node_t = detail.get("node_type", "")
+                                    exc_m = detail.get("exception_message", "")
+                                    err_msg = f"ComfyUI 节点 {node_t} 报错: {exc_m}".strip()
+                                    break
+                            raise RuntimeError(err_msg)
+
+                        output_images: list[dict[str, Any]] = []
+                        temp_images: list[dict[str, Any]] = []
                         for _nid, node_out in (entry.get("outputs") or {}).items():
                             for img in node_out.get("images") or []:
-                                images.append(img)
+                                if img.get("type", "output") == "output":
+                                    output_images.append(img)
+                                else:
+                                    temp_images.append(img)
+                        images = output_images if output_images else temp_images
                         return {"prompt_id": prompt_id, "images": images}
                 await asyncio.sleep(1.0)
         raise TimeoutError("等待 ComfyUI 出图超时")
 
-    async def download_output_image(self, img_ref: dict[str, Any], dest_path: Path) -> Path:
+    async def download_output_image(self, img_ref: dict[str, Any], base_dir: Path) -> Path:
+        raw_fname = str(img_ref.get("filename", "") or "")
+        safe_fname = Path(raw_fname).name
+        if not safe_fname or safe_fname in (".", ".."):
+            raise ValueError(f"非法输出文件名: {raw_fname}")
+
+        raw_sub = str(img_ref.get("subfolder", "") or "").replace("\\", "/")
+        safe_parts = [p for p in raw_sub.split("/") if p and p not in (".", "..") and ":" not in p]
+        dest_path = (base_dir / Path(*safe_parts) / safe_fname) if safe_parts else (base_dir / safe_fname)
+
+        resolved_base = base_dir.resolve()
+        resolved_dest = dest_path.resolve()
+        if os.path.commonpath([str(resolved_base), str(resolved_dest)]) != str(resolved_base):
+            raise ValueError("拒绝写入目标输出目录之外的路径")
+
         params = {
-            "filename": img_ref.get("filename", ""),
-            "subfolder": img_ref.get("subfolder", ""),
+            "filename": raw_fname,
+            "subfolder": str(img_ref.get("subfolder", "") or ""),
             "type": img_ref.get("type", "output"),
         }
         async with httpx.AsyncClient(timeout=60.0) as client:
             resp = await client.get(f"{self.base_url}/view", params=params)
             resp.raise_for_status()
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            dest_path.write_bytes(resp.content)
-        return dest_path
+            resolved_dest.parent.mkdir(parents=True, exist_ok=True)
+            resolved_dest.write_bytes(resp.content)
+        return resolved_dest

@@ -15,15 +15,23 @@ from ..schemas import ComfyWorkflowCreate, ComfyWorkflowInspectRequest, ComfyWor
 router = APIRouter(prefix="/api/workflows", tags=["workflows"])
 
 
+_inspect_cache: dict[tuple[int, str], dict[str, Any]] = {}
+
+
 def _serialize_workflow(row: Any, include_json: bool = True) -> dict[str, Any]:
     d = dict(row)
-    wf_obj = json.loads(d["workflow_json"] or "{}")
+    cache_key = (int(d["id"]), str(d["updated_at"]))
+    info = _inspect_cache.get(cache_key)
+    if info is None:
+        wf_obj = json.loads(d["workflow_json"] or "{}")
+        try:
+            info = inspect_comfy_workflow(wf_obj)
+        except Exception:
+            info = {"node_count": len(wf_obj), "nodes": [], "detected_params": {}}
+        if len(_inspect_cache) > 128:
+            _inspect_cache.clear()
+        _inspect_cache[cache_key] = info
     bindings = json.loads(d["bindings_json"] or "{}")
-    info: dict[str, Any] = {}
-    try:
-        info = inspect_comfy_workflow(wf_obj)
-    except Exception:
-        info = {"node_count": len(wf_obj), "nodes": [], "detected_params": {}}
 
     out = {
         "id": d["id"],
@@ -48,12 +56,12 @@ def _serialize_workflow(row: Any, include_json: bool = True) -> dict[str, Any]:
 
 
 @router.get("")
-def list_workflows() -> list[dict[str, Any]]:
+def list_workflows(include_json: bool = False) -> list[dict[str, Any]]:
     with db_session() as conn:
         rows = conn.execute(
             "SELECT * FROM comfy_workflows ORDER BY is_builtin ASC, use_count DESC, updated_at DESC"
         ).fetchall()
-        return [_serialize_workflow(r, include_json=True) for r in rows]
+        return [_serialize_workflow(r, include_json=include_json) for r in rows]
 
 
 @router.post("/inspect")
@@ -274,6 +282,11 @@ def update_workflow(workflow_id: int, payload: ComfyWorkflowUpdate) -> dict[str,
             bindings_json = json.dumps(payload.bindings, ensure_ascii=False)
 
         name = payload.name.strip() if payload.name is not None else existing["name"]
+        dup = conn.execute(
+            "SELECT id FROM comfy_workflows WHERE name = ? AND id != ?", (name, workflow_id)
+        ).fetchone()
+        if dup:
+            raise HTTPException(status_code=409, detail="工作流名称已被占用")
         desc = payload.description.strip() if payload.description is not None else existing["description"]
         arch = payload.model_arch if payload.model_arch is not None else existing["model_arch"]
 

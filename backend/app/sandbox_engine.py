@@ -140,6 +140,9 @@ def _render_sandbox_png(
         denoise=req.denoise,
         loras=[l.model_dump() for l in req.loras if l.enabled],
         natural_prompt=req.natural_prompt,
+        clip_name=req.clip_name or "qwen_3_06b_base.safetensors",
+        clip_type=req.clip_type or "qwen_image",
+        vae_name=req.vae_name or "qwen_image_vae.safetensors",
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     img.save(out_path, format="PNG", pnginfo=pnginfo, optimize=True)

@@ -5,6 +5,7 @@ import { TopBar } from './components/TopBar'
 import { usePreferences } from './hooks/usePreferences'
 import { useToast } from './hooks/useToast'
 import { ArtifactsPage } from './pages/ArtifactsPage'
+import { GuidePage } from './pages/GuidePage'
 import { SettingsPage } from './pages/SettingsPage'
 import { StudioPage } from './pages/StudioPage'
 import { SystemPage } from './pages/SystemPage'
@@ -38,6 +39,8 @@ export default function App() {
   // Cross-tab bridges
   const [studioDraft, setStudioDraft] = useState<StudioDraftPayload | null>(null)
   const [galleryRefreshSignal, setGalleryRefreshSignal] = useState(0)
+  const [resourcesRefreshSignal, setResourcesRefreshSignal] = useState(0)
+  const [lastUpdatedArtifact, setLastUpdatedArtifact] = useState<Artifact | null>(null)
 
   // Shared Lightbox state
   const [lightboxId, setLightboxId] = useState<number | null>(null)
@@ -45,7 +48,12 @@ export default function App() {
 
   const tagLookup = useMemo(() => {
     const map = new Map<string, PromptTag>()
-    for (const t of tags) map.set(t.text.toLowerCase(), t)
+    for (const t of tags) {
+      map.set(`${t.polarity}:${t.text.toLowerCase()}`, t)
+      if (!map.has(t.text.toLowerCase())) {
+        map.set(t.text.toLowerCase(), t)
+      }
+    }
     return map
   }, [tags])
 
@@ -118,8 +126,8 @@ export default function App() {
     if (natText && posText.endsWith(natText)) {
       posText = posText.slice(0, posText.length - natText.length).replace(/,\s*$/, '')
     }
-    const posChips = parseRawPromptToChips(posText, tagLookup)
-    const negChips = parseRawPromptToChips(art.negative_prompt || '', tagLookup)
+    const posChips = parseRawPromptToChips(posText, tagLookup, 'positive')
+    const negChips = parseRawPromptToChips(art.negative_prompt || '', tagLookup, 'negative')
     const arch: ModelArch =
       art.model_arch === 'anima_turbo'
         ? 'anima_turbo'
@@ -141,7 +149,7 @@ export default function App() {
       sampler: art.sampler || undefined,
       scheduler: art.scheduler || undefined,
       denoise: art.denoise ?? undefined,
-      seed: art.seed && !Number.isNaN(Number(art.seed)) ? Number(art.seed) : -1,
+      seed: art.seed && /^-?\d+$/.test(art.seed.trim()) ? art.seed.trim() : '-1',
       loras: art.loras?.length
         ? art.loras.map((l) => ({
             name: l.name,
@@ -220,6 +228,8 @@ export default function App() {
       <main className="flex-1 min-h-0 overflow-hidden">
         <div className={activeTab === 'studio' ? 'h-full' : 'hidden'}>
           <StudioPage
+            isActive={activeTab === 'studio' && lightboxId === null}
+            resourcesRefreshSignal={resourcesRefreshSignal}
             categories={categories}
             tags={tags}
             presets={presets}
@@ -255,6 +265,9 @@ export default function App() {
 
         {activeTab === 'artifacts' && (
           <ArtifactsPage
+            albums={albums}
+            updatedArtifact={lastUpdatedArtifact}
+            onRefreshAlbums={loadTagData}
             onOpenLightbox={(art, list) => {
               setLightboxList(list)
               setLightboxId(art.id)
@@ -270,6 +283,10 @@ export default function App() {
           <SystemPage
             status={status}
             onRefreshStatus={loadStatus}
+            onSettingsSaved={() => {
+              setResourcesRefreshSignal((n) => n + 1)
+              setGalleryRefreshSignal((n) => n + 1)
+            }}
             onFreeVram={handleFreeVram}
             freeingVram={freeingVram}
             onNotify={push}
@@ -285,6 +302,8 @@ export default function App() {
             onNotify={push}
           />
         )}
+
+        {activeTab === 'guide' && <GuidePage onJumpTab={setActiveTab} />}
       </main>
 
       {/* Global Artifact Inspector Lightbox */}
@@ -295,13 +314,20 @@ export default function App() {
         categories={categories}
         onClose={() => setLightboxId(null)}
         onNavigate={(id) => setLightboxId(id)}
-        onUpdated={() => setGalleryRefreshSignal((n) => n + 1)}
+        onUpdated={(art) => {
+          setLastUpdatedArtifact(art)
+          loadTagData()
+        }}
         onDeleted={() => {
           setGalleryRefreshSignal((n) => n + 1)
           loadStatus()
         }}
         onReuseInStudio={handleReuseArtifactInStudio}
         onWorkflowExtracted={loadWorkflows}
+        onTagsExtracted={() => {
+          loadTagData()
+          loadStatus()
+        }}
         onNotify={push}
       />
 

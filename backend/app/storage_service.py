@@ -178,7 +178,11 @@ def index_single_file(
 
 
 def scan_watched_folders(folder_id: int | None = None) -> dict[str, Any]:
-    """Zero-copy incremental scanner across enabled watched folders."""
+    """
+    Zero-copy incremental scanner across enabled watched folders.
+    Loads existing file stat snapshots once per folder so scanning 10,000+ unchanged images
+    performs ZERO per-file SQLite opens or PRAGMAs.
+    """
     ensure_dirs()
     with db_session() as conn:
         if folder_id is not None:
@@ -204,9 +208,25 @@ def scan_watched_folders(folder_id: int | None = None) -> dict[str, Any]:
             errors.append(f"目录不存在或不可访问: {folder['path']}")
             continue
 
+        # 1. Snapshot existing indexed entries in memory (single SQLite query)
+        with db_session() as conn:
+            existing_rows = conn.execute(
+                "SELECT id, file_path, file_size, file_mtime, folder_id FROM artifacts WHERE folder_id = ?",
+                (fid,),
+            ).fetchall()
+            # Also check global paths (in case a file was preserved when a folder was unmounted)
+            all_path_rows = conn.execute("SELECT id, file_path, file_size, file_mtime FROM artifacts").fetchall()
+
+        folder_map = {r["file_path"]: (int(r["id"]), int(r["file_size"]), float(r["file_mtime"])) for r in existing_rows}
+        global_map = {r["file_path"]: (int(r["id"]), int(r["file_size"]), float(r["file_mtime"])) for r in all_path_rows}
+
         seen_paths: set[str] = set()
+        to_insert: list[tuple[Any, ...]] = []
+        to_update: list[tuple[Any, ...]] = []
+        now = utc_now()
+
+        # 2. Walk disk without holding DB lock; parse metadata ONLY for new or modified files
         for dirpath, dirnames, filenames in os.walk(root):
-            # Skip hidden/cache/trash folders
             dirnames[:] = [d for d in dirnames if not d.startswith(".")]
             for fname in filenames:
                 fp = Path(dirpath) / fname
@@ -215,23 +235,122 @@ def scan_watched_folders(folder_id: int | None = None) -> dict[str, Any]:
                 norm = _normalize_path(fp)
                 seen_paths.add(norm)
                 try:
-                    res = index_single_file(fp, folder_id=fid, source_engine="watched")
-                    if res:
-                        if res["status"] == "indexed":
-                            indexed += 1
-                        elif res["status"] == "updated":
+                    st = fp.stat()
+                    file_size = st.st_size
+                    file_mtime = st.st_mtime
+                    prev = global_map.get(norm)
+                    if prev and prev[1] == file_size and abs(prev[2] - file_mtime) < 0.01:
+                        # Re-attach folder_id if previously orphaned
+                        if norm not in folder_map:
+                            to_update.append(("reattach", fid, now, prev[0]))
                             updated += 1
                         else:
                             unchanged += 1
+                        continue
+
+                    meta = extract_image_metadata(fp)
+                    sha256 = compute_sha256(fp)
+                    created_ts = datetime.fromtimestamp(file_mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    loras_json = json.dumps(meta.get("loras") or [], ensure_ascii=False)
+                    ext = fp.suffix.lower().lstrip(".")
+
+                    if prev:
+                        to_update.append((
+                            "full",
+                            fid,
+                            fp.name,
+                            ext,
+                            file_size,
+                            file_mtime,
+                            sha256,
+                            int(meta.get("width") or 0),
+                            int(meta.get("height") or 0),
+                            str(meta.get("model_name") or ""),
+                            str(meta.get("model_arch") or ""),
+                            str(meta.get("prompt") or ""),
+                            str(meta.get("negative_prompt") or ""),
+                            str(meta.get("natural_prompt") or ""),
+                            str(meta.get("seed") or ""),
+                            meta.get("steps"),
+                            meta.get("cfg"),
+                            str(meta.get("sampler") or ""),
+                            str(meta.get("scheduler") or ""),
+                            meta.get("denoise"),
+                            loras_json,
+                            str(meta.get("metadata_format") or ""),
+                            str(meta.get("raw_metadata") or ""),
+                            now,
+                            prev[0],
+                        ))
+                        updated += 1
+                    else:
+                        to_insert.append((
+                            fid,
+                            norm,
+                            fp.name,
+                            ext,
+                            file_size,
+                            file_mtime,
+                            sha256,
+                            int(meta.get("width") or 0),
+                            int(meta.get("height") or 0),
+                            str(meta.get("model_name") or ""),
+                            str(meta.get("model_arch") or ""),
+                            str(meta.get("prompt") or ""),
+                            str(meta.get("negative_prompt") or ""),
+                            str(meta.get("natural_prompt") or ""),
+                            str(meta.get("seed") or ""),
+                            meta.get("steps"),
+                            meta.get("cfg"),
+                            str(meta.get("sampler") or ""),
+                            str(meta.get("scheduler") or ""),
+                            meta.get("denoise"),
+                            loras_json,
+                            str(meta.get("metadata_format") or ""),
+                            str(meta.get("raw_metadata") or ""),
+                            "watched",
+                            created_ts,
+                            now,
+                        ))
+                        indexed += 1
                 except Exception as exc:
                     errors.append(f"{fname}: {exc}")
 
-        # Prune DB rows whose underlying file was deleted outside Koma
+        missing_ids = [aid for fpath, (aid, _sz, _mt) in folder_map.items() if fpath not in seen_paths]
+
+        # 3. Apply all inserts, updates, and missing-file prunes in ONE single transaction
         with db_session() as conn:
-            rows = conn.execute(
-                "SELECT id, file_path FROM artifacts WHERE folder_id = ?", (fid,)
-            ).fetchall()
-            missing_ids = [r["id"] for r in rows if r["file_path"] not in seen_paths]
+            if to_insert:
+                conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO artifacts (
+                        folder_id, file_path, file_name, file_ext, file_size, file_mtime, sha256,
+                        width, height, model_name, model_arch, prompt, negative_prompt, natural_prompt,
+                        seed, steps, cfg, sampler, scheduler, denoise, loras_json, metadata_format,
+                        raw_metadata, source_engine, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    to_insert,
+                )
+            for item in to_update:
+                if item[0] == "reattach":
+                    conn.execute(
+                        "UPDATE artifacts SET folder_id = ?, updated_at = ? WHERE id = ?",
+                        (item[1], item[2], item[3]),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE artifacts SET
+                            folder_id = ?, file_name = ?, file_ext = ?, file_size = ?, file_mtime = ?,
+                            sha256 = ?, width = ?, height = ?, model_name = ?, model_arch = ?,
+                            prompt = ?, negative_prompt = ?, natural_prompt = ?, seed = ?, steps = ?,
+                            cfg = ?, sampler = ?, scheduler = ?, denoise = ?, loras_json = ?,
+                            metadata_format = ?, raw_metadata = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        item[1:],
+                    )
             if missing_ids:
                 conn.executemany("DELETE FROM artifacts WHERE id = ?", [(i,) for i in missing_ids])
                 removed += len(missing_ids)
@@ -456,6 +575,7 @@ def find_duplicate_groups() -> list[dict[str, Any]]:
             inodes: set[tuple[int, int]] = set()
             for r in rows:
                 d = dict(r)
+                d["is_favorite"] = bool(d["is_favorite"])
                 try:
                     st = os.stat(d["file_path"])
                     inode_key = (st.st_dev, st.st_ino)
@@ -491,6 +611,7 @@ def deduplicate_artifacts(
 
     processed_files = 0
     freed_bytes = 0
+    trashed_bytes = 0
     errors: list[str] = []
 
     for group in groups:
@@ -518,7 +639,6 @@ def deduplicate_artifacts(
                     continue  # Already hardlinked
 
                 if mode == "hardlink":
-                    # Hardlinks require same filesystem/drive (e.g. both on D:)
                     if dup_stat.st_dev != primary_stat.st_dev:
                         errors.append(
                             f"跨磁盘无法创建硬链接 ({dup_path.name} 与 {primary_path.name} 不在同一分区)，请改用移入回收站或删除。"
@@ -530,7 +650,8 @@ def deduplicate_artifacts(
                     os.link(primary_path, tmp_link)
                     os.replace(tmp_link, dup_path)
                     processed_files += 1
-                    freed_bytes += int(dup["file_size"])
+                    if dup_stat.st_nlink == 1:
+                        freed_bytes += int(dup["file_size"])
                 elif mode == "trash":
                     with db_session() as conn:
                         conn.execute(
@@ -538,13 +659,15 @@ def deduplicate_artifacts(
                             (utc_now(), utc_now(), dup["id"]),
                         )
                     processed_files += 1
-                    freed_bytes += int(dup["file_size"])
+                    trashed_bytes += int(dup["file_size"])
                 elif mode == "delete":
+                    nlink = dup_stat.st_nlink
                     dup_path.unlink(missing_ok=True)
                     with db_session() as conn:
                         conn.execute("DELETE FROM artifacts WHERE id = ?", (dup["id"],))
                     processed_files += 1
-                    freed_bytes += int(dup["file_size"])
+                    if nlink == 1:
+                        freed_bytes += int(dup["file_size"])
             except Exception as exc:
                 errors.append(f"{dup_path.name}: {exc}")
 
@@ -552,8 +675,27 @@ def deduplicate_artifacts(
         "mode": mode,
         "processed_files": processed_files,
         "freed_bytes": freed_bytes,
+        "trashed_bytes": trashed_bytes,
         "errors": errors[:20],
     }
+
+
+def _pick_unique_webp_path(src_path: Path) -> Path:
+    """Pick a WebP destination path guaranteed not to collide on disk OR in SQLite artifacts table."""
+    with db_session() as conn:
+        existing_paths = {
+            r[0]
+            for r in conn.execute(
+                "SELECT file_path FROM artifacts WHERE file_path LIKE ?",
+                (f"{str(src_path.parent.resolve())}%",),
+            ).fetchall()
+        }
+    candidate = src_path.with_suffix(".webp")
+    idx = 1
+    while candidate.exists() or _normalize_path(candidate) in existing_paths:
+        candidate = src_path.with_name(f"{src_path.stem}_opt{idx}.webp")
+        idx += 1
+    return candidate
 
 
 def convert_artifact_to_webp(
@@ -561,7 +703,12 @@ def convert_artifact_to_webp(
     lossless: bool = False,
     quality: int = 92,
 ) -> dict[str, Any]:
-    """Convert a PNG artifact to WebP in place while preserving generation metadata in EXIF & SQLite."""
+    """
+    Convert a PNG artifact to WebP while:
+    1) Losslessly preserving Chinese/Unicode prompt metadata via pure-ASCII JSON (ensure_ascii=True) in EXIF 0x010E,
+    2) Preserving ComfyUI raw_metadata workflow graph when within EXIF size limits,
+    3) Updating SQLite BEFORE deleting the original PNG so failures can never lose the source image.
+    """
     with db_session() as conn:
         row = conn.execute("SELECT * FROM artifacts WHERE id = ?", (artifact_id,)).fetchone()
         if not row:
@@ -574,12 +721,10 @@ def convert_artifact_to_webp(
     if src_path.suffix.lower() == ".webp":
         return {"id": artifact_id, "skipped": True, "saved_bytes": 0, "new_path": str(src_path)}
 
-    dst_path = src_path.with_suffix(".webp")
-    if dst_path.exists():
-        dst_path = src_path.with_name(f"{src_path.stem}_opt.webp")
-
+    dst_path = _pick_unique_webp_path(src_path)
     old_size = src_path.stat().st_size
-    meta_payload = {
+
+    meta_payload: dict[str, Any] = {
         "_koma_webp": True,
         "model_name": art["model_name"],
         "model_arch": art["model_arch"],
@@ -595,10 +740,21 @@ def convert_artifact_to_webp(
         "loras": json.loads(art["loras_json"] or "[]"),
         "metadata_format": art["metadata_format"] or "koma",
     }
+    raw_meta = str(art.get("raw_metadata") or "")
+    if raw_meta:
+        # Include compact ComfyUI workflow graph if ASCII-escaped size stays safely under 60KB EXIF cap
+        candidate_with_raw = {**meta_payload, "raw_metadata": raw_meta}
+        encoded_with_raw = json.dumps(candidate_with_raw, ensure_ascii=True, separators=(",", ":"))
+        if len(encoded_with_raw.encode("ascii")) <= 58000:
+            exif_json = encoded_with_raw
+        else:
+            exif_json = json.dumps(meta_payload, ensure_ascii=True, separators=(",", ":"))
+    else:
+        exif_json = json.dumps(meta_payload, ensure_ascii=True, separators=(",", ":"))
 
     with Image.open(src_path) as img:
         exif = img.getexif()
-        exif[0x010E] = json.dumps(meta_payload, ensure_ascii=False)
+        exif[0x010E] = exif_json
         img.save(
             dst_path,
             format="WEBP",
@@ -610,32 +766,41 @@ def convert_artifact_to_webp(
 
     new_size = dst_path.stat().st_size
     if new_size >= old_size:
-        # Don't replace if WebP wasn't actually smaller!
         dst_path.unlink(missing_ok=True)
         return {"id": artifact_id, "skipped": True, "saved_bytes": 0, "reason": "转换后体积未减小，已保留原图"}
 
     new_sha = compute_sha256(dst_path)
     new_mtime = dst_path.stat().st_mtime
-    src_path.unlink(missing_ok=True)
+    norm_dst = _normalize_path(dst_path)
 
-    with db_session() as conn:
-        conn.execute(
-            """
-            UPDATE artifacts
-            SET file_path = ?, file_name = ?, file_ext = 'webp',
-                file_size = ?, file_mtime = ?, sha256 = ?, updated_at = ?
-            WHERE id = ?
-            """,
-            (
-                _normalize_path(dst_path),
-                dst_path.name,
-                new_size,
-                new_mtime,
-                new_sha,
-                utc_now(),
-                artifact_id,
-            ),
-        )
+    # Commit DB update FIRST; only remove source PNG after DB succeeds!
+    try:
+        with db_session() as conn:
+            conn.execute(
+                """
+                UPDATE artifacts
+                SET file_path = ?, file_name = ?, file_ext = 'webp',
+                    file_size = ?, file_mtime = ?, sha256 = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    norm_dst,
+                    dst_path.name,
+                    new_size,
+                    new_mtime,
+                    new_sha,
+                    utc_now(),
+                    artifact_id,
+                ),
+            )
+    except Exception:
+        dst_path.unlink(missing_ok=True)
+        raise
+
+    try:
+        src_path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
     return {
         "id": artifact_id,
@@ -643,20 +808,22 @@ def convert_artifact_to_webp(
         "old_bytes": old_size,
         "new_bytes": new_size,
         "saved_bytes": old_size - new_size,
-        "new_path": _normalize_path(dst_path),
+        "new_path": norm_dst,
     }
 
 
 def generate_extra_model_paths_yaml(base_path: str, include_a1111_style: bool = True) -> str:
     """Generate a ready-to-use ComfyUI extra_model_paths.yaml so ComfyUI & Forge/A1111 share one single model folder."""
     cleaned = base_path.strip().rstrip("\\/")
+    yaml_quoted = "'" + cleaned.replace("'", "''") + "'"
+    a1111_quoted = "'" + (cleaned + "\\stable-diffusion-webui").replace("'", "''") + "'"
     lines = [
         "# Koma 生成的 ComfyUI 模型路径复用配置 (extra_model_paths.yaml)",
         "# 使用方式：将此文件保存到 ComfyUI 根目录，重命名为 extra_model_paths.yaml 并重启 ComfyUI。",
         "# 效果：Illustrious-XL 底模、Anima UNET/Qwen 编码器、VAE 与 LoRA 只需存一份，磁盘空间 100% 复用！",
         "",
         "koma_shared_models:",
-        f"    base_path: {cleaned}",
+        f"    base_path: {yaml_quoted}",
         "    is_default: true",
         "    checkpoints: checkpoints/",
         "    diffusion_models: |",
@@ -679,7 +846,7 @@ def generate_extra_model_paths_yaml(base_path: str, include_a1111_style: bool = 
             "",
             "# 若你同时安装了 SD WebUI / Forge，可取消下方注释直接复用其 models 目录：",
             "# a1111_forge_shared:",
-            f"#     base_path: {cleaned}\\stable-diffusion-webui",
+            f"#     base_path: {a1111_quoted}",
             "#     checkpoints: models/Stable-diffusion",
             "#     loras: models/Lora",
             "#     vae: models/VAE",

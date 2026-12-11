@@ -60,7 +60,7 @@ export interface ComfyWorkflow {
   name: string
   description: string
   model_arch: string
-  workflow_json: string
+  workflow_json?: string
   bindings: ComfyWorkflowBindings
   node_count: number
   nodes: ComfyWorkflowNodeSummary[]
@@ -353,7 +353,7 @@ export interface DuplicateGroup {
     file_size: number
     width: number
     height: number
-    is_favorite: number
+    is_favorite: boolean
     rating: number
     created_at: string
     already_hardlinked: boolean
@@ -374,9 +374,9 @@ export interface StudioDraftPayload {
   sampler?: string
   scheduler?: string
   denoise?: number
-  seed?: number
+  seed?: string
   batch_size?: number
   loras?: LoraItem[]
 }
 
-export type ActiveTab = 'studio' | 'tags' | 'artifacts' | 'system' | 'settings'
+export type ActiveTab = 'studio' | 'tags' | 'artifacts' | 'system' | 'settings' | 'guide'

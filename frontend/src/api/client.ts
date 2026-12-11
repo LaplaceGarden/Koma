@@ -17,9 +17,14 @@ import type {
 } from '../types'
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  const { headers: customHeaders, ...rest } = options || {}
+  const mergedHeaders =
+    rest.body instanceof FormData
+      ? customHeaders
+      : { 'Content-Type': 'application/json', ...(customHeaders as Record<string, string> | undefined) }
   const res = await fetch(url, {
-    headers: options?.body instanceof FormData ? undefined : { 'Content-Type': 'application/json' },
-    ...options,
+    ...rest,
+    headers: mergedHeaders,
   })
   if (!res.ok) {
     let msg = `请求失败 (${res.status})`
@@ -65,9 +70,37 @@ export function composePromptString(tags: PromptTagChip[], naturalPrompt = ''): 
   return tagStr || nat
 }
 
+function hasOuterWrappingParens(text: string): boolean {
+  if (text.length < 3 || !text.startsWith('(') || !text.endsWith(')')) return false
+  let depth = 0
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '(') depth++
+    else if (text[i] === ')') {
+      depth--
+      if (depth === 0 && i < text.length - 1) return false
+    }
+  }
+  return depth === 0
+}
+
+export function lookupPromptTag(
+  tagLookup: Map<string, PromptTag> | undefined,
+  text: string,
+  polarity?: 'positive' | 'negative',
+): PromptTag | undefined {
+  if (!tagLookup) return undefined
+  const key = text.toLowerCase()
+  if (polarity) {
+    const exact = tagLookup.get(`${polarity}:${key}`)
+    if (exact) return exact
+  }
+  return tagLookup.get(key)
+}
+
 export function parseRawPromptToChips(
   raw: string,
   tagLookup?: Map<string, PromptTag>,
+  polarity?: 'positive' | 'negative',
 ): PromptTagChip[] {
   if (!raw.trim()) return []
   const tokens: string[] = []
@@ -92,24 +125,30 @@ export function parseRawPromptToChips(
   const seen = new Set<string>()
   const chips: PromptTagChip[] = []
   for (const rawTok of tokens) {
-    let text = rawTok
+    let text = rawTok.trim()
     let weight = 1.0
-    const m = /^\((.+?):([0-9]+(?:\.[0-9]+)?)\)$/.exec(text)
-    if (m) {
-      text = m[1].trim()
-      weight = Math.max(0.1, Math.min(3.0, Number(m[2]) || 1.0))
-    } else if (text.startsWith('(') && text.endsWith(')') && text.length > 2) {
-      text = text.slice(1, -1).trim()
-      weight = 1.1
+    while (hasOuterWrappingParens(text)) {
+      const m = /^\((.+?):([0-9]+(?:\.[0-9]+)?)\)$/.exec(text)
+      if (m) {
+        text = m[1].trim()
+        const explicit = Number(m[2])
+        weight *= Number.isFinite(explicit) ? explicit : 1.0
+      } else {
+        const inner = text.slice(1, -1).trim()
+        if (!inner) break
+        text = inner
+        weight *= 1.1
+      }
     }
+    text = text.replace(/\s+/g, ' ').trim()
     if (!text) continue
     const k = text.toLowerCase()
     if (seen.has(k)) continue
     seen.add(k)
-    const found = tagLookup?.get(k)
+    const found = lookupPromptTag(tagLookup, text, polarity)
     chips.push({
       text,
-      weight,
+      weight: Math.round(Math.max(0.1, Math.min(3.0, weight)) * 100) / 100,
       muted: false,
       label_zh: found?.label_zh,
       color_token: found?.color_token,
@@ -176,7 +215,7 @@ export const api = {
   submitGeneration: (body: Record<string, unknown>) =>
     request<GenerationJob>('/api/generate', { method: 'POST', body: JSON.stringify(body) }),
   previewWorkflow: (body: Record<string, unknown>) =>
-    request<{ seed: number; positive_prompt: string; negative_prompt: string; workflow: Record<string, unknown> }>(
+    request<{ seed: string; positive_prompt: string; negative_prompt: string; workflow: Record<string, unknown>; workflow_json?: string }>(
       '/api/generate/preview-workflow',
       { method: 'POST', body: JSON.stringify(body) },
     ),
@@ -279,7 +318,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  removeFolder: (id: number) => request<{ ok: boolean }>(`/api/system/folders/${id}`, { method: 'DELETE' }),
+  removeFolder: (id: number) =>
+    request<{ ok: boolean; preserved_curated?: number; removed_index?: number }>(`/api/system/folders/${id}`, {
+      method: 'DELETE',
+    }),
   scanFolders: (folderId?: number) => {
     const qs = folderId ? `?folder_id=${folderId}` : ''
     return request<{ folders_scanned: number; indexed: number; updated: number; unchanged: number; removed: number; errors: string[] }>(
@@ -290,7 +332,7 @@ export const api = {
   getStorageStats: () => request<StorageStats>('/api/system/storage'),
   getDuplicates: () => request<DuplicateGroup[]>('/api/system/storage/duplicates'),
   runDedupe: (body: { mode: 'hardlink' | 'trash' | 'delete'; keep_strategy: 'favorited_or_oldest' | 'oldest' | 'newest'; hashes?: string[] }) =>
-    request<{ mode: string; processed_files: number; freed_bytes: number; errors: string[] }>(
+    request<{ mode: string; processed_files: number; freed_bytes: number; trashed_bytes?: number; errors: string[] }>(
       '/api/system/storage/dedupe',
       { method: 'POST', body: JSON.stringify(body) },
     ),

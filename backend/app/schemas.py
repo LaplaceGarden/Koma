@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Literal, Optional
-from pydantic import BaseModel, Field
+from typing import Any, Literal, Optional, Union
+from pydantic import BaseModel, Field, field_validator
 
 
 # ---------- Tag Categories ----------
@@ -118,8 +118,20 @@ class GenerateRequest(BaseModel):
     sampler: str = "euler_ancestral"
     scheduler: str = "normal"
     denoise: float = Field(default=1.0, ge=0.05, le=1.0)
-    seed: int = -1  # -1 means random
+    seed: Union[int, str] = -1  # -1 means random; supports 64-bit ComfyUI seeds as string without JS precision loss
     batch_size: int = Field(default=1, ge=1, le=8)
+
+    @field_validator("seed", mode="before")
+    @classmethod
+    def _parse_seed(cls, v: Any) -> int:
+        if v is None or v == "":
+            return -1
+        if isinstance(v, bool):
+            raise ValueError("seed 必须是整数")
+        try:
+            return int(str(v).strip())
+        except (TypeError, ValueError):
+            raise ValueError("seed 必须是整数或 -1")
     workflow_id: Optional[int] = None
     workflow_bindings: Optional[dict[str, Any]] = None
     override_workflow_model: bool = False

@@ -158,7 +158,9 @@ export function TagsPage({
     const msg =
       cat.tag_count > 0 && other
         ? `分类「${cat.name}」下有 ${cat.tag_count} 个标签。确认删除？（其中的标签将安全迁移到「${other.name}」）`
-        : `确认删除分类「${cat.name}」？`
+        : cat.tag_count > 0 && !other
+          ? `警告：「${cat.name}」是最后一个分类，其下有 ${cat.tag_count} 个标签。删除它将同时清空这 ${cat.tag_count} 个标签！确认继续？`
+          : `确认删除分类「${cat.name}」？`
     if (!window.confirm(msg)) return
     try {
       await api.deleteCategory(cat.id, cat.tag_count > 0 ? other?.id : undefined)
@@ -460,9 +462,13 @@ export function TagsPage({
                   type="button"
                   onClick={async () => {
                     if (!window.confirm(`删除配方「${p.name}」？`)) return
-                    await api.deletePreset(p.id)
-                    onRefresh()
-                    onNotify('已删除配方', 'info')
+                    try {
+                      await api.deletePreset(p.id)
+                      onRefresh()
+                      onNotify('已删除配方', 'info')
+                    } catch (err) {
+                      onNotify((err as Error).message, 'error')
+                    }
                   }}
                   className="opacity-60 hover:opacity-100"
                 >
@@ -865,13 +871,13 @@ export function TagsPage({
             <div className="grid grid-cols-2 gap-3 items-center">
               <div>
                 <label className="block text-xs font-medium mb-1">
-                  默认权重: <span className="font-mono">{tagWeight.toFixed(1)}</span>
+                  默认权重: <span className="font-mono">{tagWeight.toFixed(2).replace(/\.00$/, '.0')}</span>
                 </label>
                 <input
                   type="range"
-                  min={0.5}
-                  max={2.0}
-                  step={0.1}
+                  min={0.1}
+                  max={3.0}
+                  step={0.05}
                   value={tagWeight}
                   onChange={(e) => setTagWeight(Number(e.target.value))}
                   className="w-full accent-[var(--tok-cyan)]"

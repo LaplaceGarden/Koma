@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import random
 import uuid
 from pathlib import Path
@@ -139,13 +140,22 @@ def _resolve_workflow_graph(
             base_wf = json.loads(row["workflow_json"])
             stored_bindings = json.loads(row["bindings_json"] or "{}")
             conn.execute("UPDATE comfy_workflows SET use_count = use_count + 1 WHERE id = ?", (req.workflow_id,))
-        merged_bindings = {**stored_bindings, **(req.workflow_bindings or {})}
+        merged_bindings = dict(stored_bindings)
+        if req.workflow_bindings:
+            for k, v in req.workflow_bindings.items():
+                # Explicit "" or None means "不覆盖" (do not inject into this node)
+                merged_bindings[k] = "" if v is None else v
         return apply_workflow_bindings(base_wf, merged_bindings, req, positive_prompt, negative_prompt, seed)
 
-    if req.model_arch == "custom" and req.custom_workflow_json:
+    if req.model_arch == "custom":
+        if not req.custom_workflow_json:
+            raise ValueError("请先在「ComfyUI 工作流」面板中选择或导入一个工作流。")
         inspected = inspect_comfy_workflow(req.custom_workflow_json)
-        bindings = {**inspected["bindings"], **(req.workflow_bindings or {})}
-        return apply_workflow_bindings(inspected["workflow"], bindings, req, positive_prompt, negative_prompt, seed)
+        merged_bindings = dict(inspected["bindings"])
+        if req.workflow_bindings:
+            for k, v in req.workflow_bindings.items():
+                merged_bindings[k] = "" if v is None else v
+        return apply_workflow_bindings(inspected["workflow"], merged_bindings, req, positive_prompt, negative_prompt, seed)
 
     return client.build_workflow(req, positive_prompt, negative_prompt, seed)
 
@@ -164,7 +174,13 @@ def preview_workflow(req: GenerateRequest) -> dict[str, Any]:
         workflow = _resolve_workflow_graph(client, req, pos, neg, seed)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"工作流 JSON 解析失败: {exc}")
-    return {"seed": seed, "positive_prompt": pos, "negative_prompt": neg, "workflow": workflow}
+    return {
+        "seed": str(seed),
+        "positive_prompt": pos,
+        "negative_prompt": neg,
+        "workflow": workflow,
+        "workflow_json": json.dumps(workflow, ensure_ascii=False, indent=2),
+    }
 
 
 async def _run_job_task(
@@ -218,21 +234,26 @@ async def _run_job_task(
                         comfy_folder_id = int(wf["id"])
 
             for img_ref in res.get("images", []):
-                fname = img_ref.get("filename", "")
-                sub = img_ref.get("subfolder", "")
+                fname = Path(str(img_ref.get("filename", "") or "")).name
+                raw_sub = str(img_ref.get("subfolder", "") or "").replace("\\", "/")
+                safe_sub_parts = [p for p in raw_sub.split("/") if p and p not in (".", "..") and ":" not in p]
                 indexed_path: Path | None = None
                 target_folder_id = default_folder_id
 
-                if comfy_out_dir_str and fname:
-                    candidate = Path(comfy_out_dir_str) / sub / fname if sub else Path(comfy_out_dir_str) / fname
-                    if candidate.exists():
-                        indexed_path = candidate
-                        target_folder_id = comfy_folder_id or default_folder_id
+                if comfy_out_dir_str and fname and fname not in (".", ".."):
+                    comfy_base = Path(comfy_out_dir_str).resolve()
+                    candidate = (comfy_base / Path(*safe_sub_parts) / fname) if safe_sub_parts else (comfy_base / fname)
+                    try:
+                        resolved_cand = candidate.resolve()
+                        if os.path.commonpath([str(comfy_base), str(resolved_cand)]) == str(comfy_base) and resolved_cand.exists():
+                            indexed_path = resolved_cand
+                            target_folder_id = comfy_folder_id or default_folder_id
+                    except ValueError:
+                        indexed_path = None
 
                 if indexed_path is None:
                     ensure_dirs()
-                    dest = DEFAULT_OUTPUT_DIR / "comfyui" / (sub or "") / fname
-                    indexed_path = await client.download_output_image(img_ref, dest)
+                    indexed_path = await client.download_output_image(img_ref, DEFAULT_OUTPUT_DIR / "comfyui")
 
                 idx_res = index_single_file(
                     indexed_path,
@@ -306,10 +327,22 @@ async def submit_generation(req: GenerateRequest) -> dict[str, Any]:
     neg = req.raw_negative_override if req.raw_negative_override is not None else compose_prompt_string(
         [t.model_dump() for t in req.negative_tags]
     )
-    if not pos.strip():
+
+    if req.model_arch == "custom" and req.workflow_id is None and not req.custom_workflow_json:
+        raise HTTPException(status_code=400, detail="请先在「ComfyUI 工作流」面板中选择或导入一个工作流。")
+
+    # Allow empty Studio positive tags if custom workflow explicitly chose not to override positive_node
+    skip_pos_override = (
+        req.model_arch == "custom"
+        and req.workflow_bindings is not None
+        and "positive_node" in req.workflow_bindings
+        and not req.workflow_bindings.get("positive_node")
+    )
+    if not pos.strip() and not skip_pos_override:
         raise HTTPException(status_code=400, detail="请至少添加一个正向 Prompt 标签或场景描述")
 
-    seed = req.seed if req.seed >= 0 else random.randint(1, 2**31 - 1)
+    seed_int = int(req.seed)
+    seed = seed_int if seed_int >= 0 else random.randint(1, 2**31 - 1)
     settings = get_settings()
     engine_pref = req.engine if req.engine != "auto" else settings.get("engine_mode", "auto")
 
@@ -335,7 +368,7 @@ async def submit_generation(req: GenerateRequest) -> dict[str, Any]:
     job_id = uuid.uuid4().hex[:12]
     now = utc_now()
     params_snapshot = {
-        "seed": seed,
+        "seed": str(seed),
         "steps": req.steps,
         "cfg": req.cfg,
         "width": req.width,
@@ -422,15 +455,24 @@ def list_jobs(limit: int = 20) -> list[dict[str, Any]]:
 
 @router.post("/jobs/{job_id}/cancel")
 async def cancel_job(job_id: str) -> dict[str, Any]:
+    with db_session() as conn:
+        row = conn.execute("SELECT id, status, engine FROM generation_jobs WHERE id = ?", (job_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if row["status"] not in ("queued", "running"):
+            raise HTTPException(status_code=409, detail=f"任务当前状态为 {row['status']}，无法中止")
+        job_engine = row["engine"]
+
     task = _active_tasks.get(job_id)
     if task and not task.done():
         task.cancel()
-    try:
-        settings = get_settings()
-        client = ComfyUIClient(settings.get("comfyui_url", "http://127.0.0.1:8188"))
-        await client.interrupt()
-    except Exception:
-        pass
+    if job_engine == "comfyui":
+        try:
+            settings = get_settings()
+            client = ComfyUIClient(settings.get("comfyui_url", "http://127.0.0.1:8188"))
+            await client.interrupt()
+        except Exception:
+            pass
     _update_job(job_id, status="cancelled", finished_at=utc_now())
     return {"ok": True, "id": job_id}
 

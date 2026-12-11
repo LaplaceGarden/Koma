@@ -542,6 +542,11 @@ def update_preset(preset_id: int, payload: PresetUpdate) -> dict[str, Any]:
         if not existing:
             raise HTTPException(status_code=404, detail="预设不存在")
         name = payload.name.strip() if payload.name is not None else existing["name"]
+        dup = conn.execute(
+            "SELECT id FROM prompt_presets WHERE name = ? AND id != ?", (name, preset_id)
+        ).fetchone()
+        if dup:
+            raise HTTPException(status_code=409, detail="预设名称已被占用")
         desc = payload.description.strip() if payload.description is not None else existing["description"]
         arch = payload.model_arch if payload.model_arch is not None else existing["model_arch"]
         pos_json = (

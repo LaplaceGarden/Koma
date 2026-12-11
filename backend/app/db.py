@@ -18,10 +18,8 @@ def utc_now() -> str:
 
 
 def get_connection() -> sqlite3.Connection:
-    ensure_dirs()
     conn = sqlite3.connect(str(DB_PATH), check_same_thread=False, timeout=30.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA cache_size=-8000;")  # Cap SQLite RAM cache to ~8MB
     conn.execute("PRAGMA temp_store=MEMORY;")
@@ -525,6 +523,7 @@ def init_db() -> None:
     ensure_dirs()
     now = utc_now()
     with db_session() as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
         conn.executescript(SCHEMA_SQL)
 
         # Ensure default settings

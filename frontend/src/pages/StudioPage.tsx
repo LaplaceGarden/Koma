@@ -35,6 +35,8 @@ import type {
 } from '../types'
 
 interface StudioPageProps {
+  isActive: boolean
+  resourcesRefreshSignal: number
   categories: TagCategory[]
   tags: PromptTag[]
   presets: PromptPreset[]
@@ -94,7 +96,22 @@ const ARCH_OPTIONS: Array<{
   },
 ]
 
+function mergeSelectOptions(list: string[] | undefined, current: string): string[] {
+  const base = list && list.length > 0 ? [...list] : []
+  if (current && !base.includes(current)) {
+    base.unshift(current)
+  }
+  return base.length > 0 ? base : ['']
+}
+
+function clampDim(val: number): number {
+  const clamped = Math.max(256, Math.min(2048, Math.round(val / 8) * 8))
+  return clamped
+}
+
 export function StudioPage({
+  isActive,
+  resourcesRefreshSignal,
   categories,
   tags,
   presets,
@@ -155,7 +172,7 @@ export function StudioPage({
   const [sampler, setSampler] = useState('euler_ancestral')
   const [scheduler, setScheduler] = useState('normal')
   const [denoise, setDenoise] = useState(1.0)
-  const [seed, setSeed] = useState(-1)
+  const [seed, setSeed] = useState('-1')
   const [batchSize, setBatchSize] = useState(1)
 
   // Modals / Drawers
@@ -167,7 +184,12 @@ export function StudioPage({
 
   const tagLookup = useMemo(() => {
     const map = new Map<string, PromptTag>()
-    for (const t of tags) map.set(t.text.toLowerCase(), t)
+    for (const t of tags) {
+      map.set(`${t.polarity}:${t.text.toLowerCase()}`, t)
+      if (!map.has(t.text.toLowerCase())) {
+        map.set(t.text.toLowerCase(), t)
+      }
+    }
     return map
   }, [tags])
 
@@ -212,7 +234,7 @@ export function StudioPage({
 
   useEffect(() => {
     loadResourcesAndJobs()
-  }, [loadResourcesAndJobs])
+  }, [loadResourcesAndJobs, resourcesRefreshSignal])
 
   const onNotifyRef = useRef(onNotify)
   const onRefreshSystemRef = useRef(onRefreshSystem)
@@ -306,12 +328,12 @@ export function StudioPage({
     }
     if (incomingDraft.steps) setSteps(incomingDraft.steps)
     if (incomingDraft.cfg) setCfg(incomingDraft.cfg)
-    if (incomingDraft.width) setWidth(incomingDraft.width)
-    if (incomingDraft.height) setHeight(incomingDraft.height)
+    if (incomingDraft.width) setWidth(clampDim(incomingDraft.width))
+    if (incomingDraft.height) setHeight(clampDim(incomingDraft.height))
     if (incomingDraft.sampler) setSampler(incomingDraft.sampler)
     if (incomingDraft.scheduler) setScheduler(incomingDraft.scheduler)
     if (incomingDraft.denoise) setDenoise(incomingDraft.denoise)
-    if (incomingDraft.seed !== undefined) setSeed(incomingDraft.seed)
+    if (incomingDraft.seed !== undefined) setSeed(String(incomingDraft.seed))
     if (incomingDraft.batch_size) setBatchSize(incomingDraft.batch_size)
     if (incomingDraft.loras) setLoras(incomingDraft.loras)
     onConsumeDraft()
@@ -424,12 +446,12 @@ export function StudioPage({
       negative_tags: negativeTags,
       steps,
       cfg,
-      width,
-      height,
+      width: clampDim(width),
+      height: clampDim(height),
       sampler,
       scheduler,
       denoise,
-      seed,
+      seed: /^-?\d+$/.test(seed.trim()) ? seed.trim() : '-1',
       batch_size: batchSize,
       workflow_id: modelArch === 'custom' ? selectedWorkflowId : null,
       workflow_bindings: modelArch === 'custom' ? workflowBindings : null,
@@ -465,8 +487,16 @@ export function StudioPage({
 
   const handleGenerate = useCallback(async () => {
     if (submitting) return
+    if (modelArch === 'custom' && selectedWorkflowId == null) {
+      onNotify('请先在「ComfyUI 工作流」面板中选择或导入一个工作流', 'error')
+      return
+    }
+    const skipPosCheck =
+      modelArch === 'custom' &&
+      'positive_node' in workflowBindings &&
+      !workflowBindings.positive_node
     const compiled = composePromptString(positiveTags, naturalPrompt)
-    if (!compiled.trim()) {
+    if (!compiled.trim() && !skipPosCheck) {
       onNotify('请先点选或输入至少一个正向提示词标签', 'error')
       return
     }
@@ -485,10 +515,11 @@ export function StudioPage({
     } finally {
       setSubmitting(false)
     }
-  }, [submitting, positiveTags, naturalPrompt, buildPayload, onNotify])
+  }, [submitting, modelArch, selectedWorkflowId, workflowBindings, positiveTags, naturalPrompt, buildPayload, onNotify])
 
-  // Keyboard shortcut Ctrl+Enter / Cmd+Enter to Generate
+  // Keyboard shortcut Ctrl+Enter / Cmd+Enter ONLY when Studio tab is active and no modal is open
   useEffect(() => {
+    if (!isActive || showPresetSave || workflowPreview !== null) return
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault()
@@ -497,7 +528,7 @@ export function StudioPage({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [handleGenerate])
+  }, [isActive, showPresetSave, workflowPreview, handleGenerate])
 
   const handleSavePreset = async () => {
     if (!presetName.trim()) {
@@ -527,7 +558,7 @@ export function StudioPage({
   const handlePreviewWorkflow = async () => {
     try {
       const res = await api.previewWorkflow(buildPayload())
-      setWorkflowPreview(JSON.stringify(res.workflow, null, 2))
+      setWorkflowPreview(res.workflow_json || JSON.stringify(res.workflow, null, 2))
     } catch (err) {
       onNotify((err as Error).message, 'error')
     }
@@ -835,7 +866,14 @@ export function StudioPage({
               {activeJob && (
                 <button
                   type="button"
-                  onClick={() => api.cancelJob(activeJob.id).then(() => onNotify('已发送中断信号', 'info'))}
+                  onClick={async () => {
+                    try {
+                      await api.cancelJob(activeJob.id)
+                      onNotify('已发送中断信号', 'info')
+                    } catch (err) {
+                      onNotify((err as Error).message, 'error')
+                    }
+                  }}
                   className="btn-danger px-2 py-1 text-[11px] inline-flex items-center gap-1"
                 >
                   <StopCircle size={13} />
@@ -976,7 +1014,7 @@ export function StudioPage({
                     onChange={(e) => setCheckpoint(e.target.value)}
                     className="input-control w-full px-2.5 py-1.5 text-xs font-mono"
                   >
-                    {(resources?.resources.checkpoints || [checkpoint]).map((c) => (
+                    {mergeSelectOptions(resources?.resources.checkpoints, checkpoint).map((c) => (
                       <option key={c} value={c}>
                         {c}
                       </option>
@@ -994,7 +1032,7 @@ export function StudioPage({
                       onChange={(e) => setUnetName(e.target.value)}
                       className="input-control w-full px-2.5 py-1.5 text-xs font-mono"
                     >
-                      {(resources?.resources.unets || [unetName]).map((u) => (
+                      {mergeSelectOptions(resources?.resources.unets, unetName).map((u) => (
                         <option key={u} value={u}>
                           {u}
                         </option>
@@ -1012,7 +1050,7 @@ export function StudioPage({
                         title={clipName}
                         className="input-control w-full min-w-0 px-2 py-1.5 text-[11px] font-mono truncate"
                       >
-                        {(resources?.resources.clips || [clipName]).map((c) => (
+                        {mergeSelectOptions(resources?.resources.clips, clipName).map((c) => (
                           <option key={c} value={c}>
                             {c}
                           </option>
@@ -1028,7 +1066,7 @@ export function StudioPage({
                         onChange={(e) => setClipType(e.target.value)}
                         className="input-control w-full min-w-0 px-2 py-1.5 text-[11px] font-mono truncate"
                       >
-                        {(resources?.resources.clip_types || [clipType]).map((t) => (
+                        {mergeSelectOptions(resources?.resources.clip_types, clipType).map((t) => (
                           <option key={t} value={t}>
                             {t}
                           </option>
@@ -1045,7 +1083,7 @@ export function StudioPage({
                       onChange={(e) => setVaeName(e.target.value)}
                       className="input-control w-full px-2.5 py-1.5 text-xs font-mono"
                     >
-                      {(resources?.resources.vaes || [vaeName]).map((v) => (
+                      {mergeSelectOptions(resources?.resources.vaes, vaeName).map((v) => (
                         <option key={v} value={v}>
                           {v}
                         </option>
@@ -1094,7 +1132,7 @@ export function StudioPage({
                         }
                         className="input-control flex-1 px-1.5 py-1 text-[11px] font-mono min-w-0"
                       >
-                        {(resources?.resources.loras || [lora.name]).map((name) => (
+                        {mergeSelectOptions(resources?.resources.loras, lora.name).map((name) => (
                           <option key={name} value={name}>
                             {name}
                           </option>
@@ -1272,7 +1310,7 @@ export function StudioPage({
                   onChange={(e) => setSampler(e.target.value)}
                   className="input-control w-full min-w-0 px-2 py-1.5 text-[11px] font-mono truncate"
                 >
-                  {(resources?.resources.samplers || [sampler]).map((s) => (
+                  {mergeSelectOptions(resources?.resources.samplers, sampler).map((s) => (
                     <option key={s} value={s}>
                       {s}
                     </option>
@@ -1288,7 +1326,7 @@ export function StudioPage({
                   onChange={(e) => setScheduler(e.target.value)}
                   className="input-control w-full min-w-0 px-2 py-1.5 text-[11px] font-mono truncate"
                 >
-                  {(resources?.resources.schedulers || [scheduler]).map((s) => (
+                  {mergeSelectOptions(resources?.resources.schedulers, scheduler).map((s) => (
                     <option key={s} value={s}>
                       {s}
                     </option>
@@ -1309,14 +1347,22 @@ export function StudioPage({
                 </label>
                 <div className="flex items-center gap-1">
                   <input
-                    type="number"
+                    type="text"
+                    inputMode="numeric"
                     value={seed}
-                    onChange={(e) => setSeed(Number(e.target.value))}
+                    onChange={(e) => {
+                      const v = e.target.value.trim()
+                      if (/^-?\d*$/.test(v)) setSeed(v)
+                    }}
+                    onBlur={() => {
+                      if (!/^-?\d+$/.test(seed.trim())) setSeed('-1')
+                    }}
                     className="input-control w-full px-2 py-1 text-xs font-mono"
+                    title="支持 ComfyUI 完整 64 位整数种子，-1 表示随机"
                   />
                   <button
                     type="button"
-                    onClick={() => setSeed(-1)}
+                    onClick={() => setSeed('-1')}
                     className="btn-secondary p-1.5"
                     title="设为随机 (-1)"
                   >

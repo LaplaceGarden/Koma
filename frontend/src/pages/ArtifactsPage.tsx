@@ -20,6 +20,9 @@ import { CompareModal } from '../components/CompareModal'
 import type { Album, Artifact, WatchedFolder } from '../types'
 
 interface ArtifactsPageProps {
+  albums: Album[]
+  updatedArtifact: Artifact | null
+  onRefreshAlbums: () => void
   onOpenLightbox: (artifact: Artifact, list: Artifact[]) => void
   onReuseInStudio: (artifact: Artifact) => void
   onRefreshSystem: () => void
@@ -28,6 +31,9 @@ interface ArtifactsPageProps {
 }
 
 export function ArtifactsPage({
+  albums,
+  updatedArtifact,
+  onRefreshAlbums,
   onOpenLightbox,
   onReuseInStudio,
   onRefreshSystem,
@@ -38,7 +44,6 @@ export function ArtifactsPage({
   const [total, setTotal] = useState(0)
   const [trashCount, setTrashCount] = useState(0)
   const [models, setModels] = useState<string[]>([])
-  const [albums, setAlbums] = useState<Album[]>([])
   const [folders, setFolders] = useState<WatchedFolder[]>([])
   const [page, setPage] = useState(1)
   const [hasMore, setHasMore] = useState(false)
@@ -76,13 +81,26 @@ export function ArtifactsPage({
 
   const loadMeta = useCallback(async () => {
     try {
-      const [als, fds] = await Promise.all([api.getAlbums(), api.getFolders()])
-      setAlbums(als)
+      const fds = await api.getFolders()
       setFolders(fds)
     } catch {
       // ignore
     }
   }, [])
+
+  // Apply in-place artifact edits from Lightbox without resetting pagination scroll!
+  useEffect(() => {
+    if (!updatedArtifact) return
+    setItems((prev) => {
+      if (viewMode === 'favorites' && !updatedArtifact.is_favorite) {
+        return prev.filter((x) => x.id !== updatedArtifact.id)
+      }
+      if (selectedAlbumId !== null && updatedArtifact.album_id !== selectedAlbumId) {
+        return prev.filter((x) => x.id !== updatedArtifact.id)
+      }
+      return prev.map((x) => (x.id === updatedArtifact.id ? { ...x, ...updatedArtifact } : x))
+    })
+  }, [updatedArtifact, viewMode, selectedAlbumId])
 
   const loadArtifacts = useCallback(
     async (targetPage: number, append = false) => {
@@ -166,7 +184,12 @@ export function ArtifactsPage({
   const quickFavorite = async (art: Artifact) => {
     try {
       const updated = await api.updateArtifact(art.id, { is_favorite: !art.is_favorite })
-      setItems((prev) => prev.map((x) => (x.id === art.id ? updated : x)))
+      if (viewMode === 'favorites' && !updated.is_favorite) {
+        setItems((prev) => prev.filter((x) => x.id !== art.id))
+        setTotal((t) => Math.max(0, t - 1))
+      } else {
+        setItems((prev) => prev.map((x) => (x.id === art.id ? updated : x)))
+      }
     } catch (err) {
       onNotify((err as Error).message, 'error')
     }
@@ -226,8 +249,20 @@ export function ArtifactsPage({
       setAlbumModalOpen(false)
       setNewAlbumName('')
       setNewAlbumDesc('')
-      loadMeta()
+      onRefreshAlbums()
       onNotify('已新建图集', 'success')
+    } catch (err) {
+      onNotify((err as Error).message, 'error')
+    }
+  }
+
+  const removeAlbum = async (al: Album) => {
+    if (!window.confirm(`确认删除图集「${al.name}」？（图集内的图片不会被删除，只会取消归类）`)) return
+    try {
+      await api.deleteAlbum(al.id)
+      if (selectedAlbumId === al.id) setSelectedAlbumId(null)
+      onRefreshAlbums()
+      onNotify(`已删除图集「${al.name}」`, 'info')
     } catch (err) {
       onNotify((err as Error).message, 'error')
     }
@@ -348,9 +383,19 @@ export function ArtifactsPage({
                 >
                   {al.name}
                 </button>
-                <span className="font-mono text-[10px] ml-1" style={{ color: 'var(--text-muted)' }}>
-                  {al.artifact_count}
-                </span>
+                <div className="flex items-center gap-1 shrink-0">
+                  <span className="font-mono text-[10px] group-hover:hidden" style={{ color: 'var(--text-muted)' }}>
+                    {al.artifact_count}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => removeAlbum(al)}
+                    className="hidden group-hover:inline-flex p-0.5 opacity-70 hover:opacity-100"
+                    title="删除图集（不删图片）"
+                  >
+                    <Trash size={12} style={{ color: 'var(--tok-red)' }} />
+                  </button>
+                </div>
               </div>
             ))}
           </div>

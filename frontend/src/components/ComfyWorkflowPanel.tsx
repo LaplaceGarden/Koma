@@ -267,7 +267,7 @@ export function ComfyWorkflowPanel({
                   const cand = activeWf.text_candidates.find((c) => c.id === e.target.value)
                   onChangeBindings({
                     ...mergedBindings,
-                    positive_node: e.target.value || undefined,
+                    positive_node: e.target.value,
                     positive_field: cand?.field || 'text',
                   })
                 }}
@@ -292,7 +292,7 @@ export function ComfyWorkflowPanel({
                   const cand = activeWf.text_candidates.find((c) => c.id === e.target.value)
                   onChangeBindings({
                     ...mergedBindings,
-                    negative_node: e.target.value || undefined,
+                    negative_node: e.target.value,
                     negative_field: cand?.field || 'text',
                   })
                 }}
@@ -314,7 +314,7 @@ export function ComfyWorkflowPanel({
               <select
                 value={mergedBindings.sampler_node || ''}
                 onChange={(e) =>
-                  onChangeBindings({ ...mergedBindings, sampler_node: e.target.value || undefined })
+                  onChangeBindings({ ...mergedBindings, sampler_node: e.target.value })
                 }
                 className="input-control w-full min-w-0 px-2 py-1 text-[11px] font-mono truncate"
               >
@@ -337,7 +337,7 @@ export function ComfyWorkflowPanel({
               <select
                 value={mergedBindings.latent_node || ''}
                 onChange={(e) =>
-                  onChangeBindings({ ...mergedBindings, latent_node: e.target.value || undefined })
+                  onChangeBindings({ ...mergedBindings, latent_node: e.target.value })
                 }
                 className="input-control w-full min-w-0 px-2 py-1 text-[11px] font-mono truncate"
               >

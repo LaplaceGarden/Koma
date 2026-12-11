@@ -141,15 +141,27 @@ def get_process_rss_bytes() -> int:
 
             counters = PROCESS_MEMORY_COUNTERS()
             counters.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
-            handle = ctypes.windll.kernel32.GetCurrentProcess()
-            ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb)
+            kernel32 = ctypes.windll.kernel32
+            kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+            psapi = ctypes.windll.psapi
+            psapi.GetProcessMemoryInfo.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(PROCESS_MEMORY_COUNTERS),
+                ctypes.c_ulong,
+            ]
+            handle = kernel32.GetCurrentProcess()
+            psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb)
             return int(counters.WorkingSetSize)
-        else:
-            import resource
+        if sys_name == "Linux" and os.path.exists("/proc/self/statm"):
+            with open("/proc/self/statm", "r", encoding="utf-8") as f:
+                parts = f.read().split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    return int(parts[1]) * os.sysconf("SC_PAGE_SIZE")
+        import resource
 
-            usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-            # macOS reports bytes; Linux reports KiB
-            return int(usage if sys_name == "Darwin" else usage * 1024)
+        usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # macOS reports bytes; Linux reports KiB (fallback)
+        return int(usage if sys_name == "Darwin" else usage * 1024)
     except Exception:
         return 0
 

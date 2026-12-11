@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import platform
 import subprocess
 import uuid
@@ -18,6 +19,32 @@ from ..schemas import AlbumCreate, ArtifactUpdate, BatchArtifactAction, ExtractT
 from ..storage_service import convert_artifact_to_webp, get_or_create_thumbnail, index_single_file
 
 router = APIRouter(prefix="/api/artifacts", tags=["artifacts"])
+
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100 MB per uploaded image safety cap
+SQL_IN_CHUNK_SIZE = 400
+
+
+def _chunked(seq: list[int], size: int = SQL_IN_CHUNK_SIZE) -> list[list[int]]:
+    return [seq[i : i + size] for i in range(0, len(seq), size)]
+
+
+def _safe_unlink_file(fp: Path, fallback_size: int) -> tuple[bool, int, Optional[str]]:
+    """
+    Safely unlink a file from disk.
+    Returns (removed_or_missing, actually_freed_bytes, error_message).
+    Only counts freed_bytes when physical link count (st_nlink) == 1 so hardlinked copies
+    don't misreport freed space, and catches Windows file-in-use OSErrors cleanly.
+    """
+    if not fp.exists():
+        return True, 0, None
+    try:
+        st = os.stat(fp)
+        nlink = st.st_nlink
+        size = st.st_size or fallback_size
+        fp.unlink()
+        return True, (int(size) if nlink == 1 else 0), None
+    except OSError as exc:
+        return False, 0, f"{fp.name}: {exc}"
 
 
 def _serialize_artifact(row: Any, include_raw: bool = False) -> dict[str, Any]:
@@ -150,8 +177,12 @@ def list_artifacts(
         where.append("a.folder_id = ?")
         params.append(folder_id)
     if ext.strip():
-        where.append("LOWER(a.file_ext) = LOWER(?)")
-        params.append(ext.strip().lstrip("."))
+        clean_ext = ext.strip().lower().lstrip(".")
+        if clean_ext in ("jpg", "jpeg"):
+            where.append("LOWER(a.file_ext) IN ('jpg', 'jpeg')")
+        else:
+            where.append("LOWER(a.file_ext) = ?")
+            params.append(clean_ext)
 
     order_map = {
         "newest": "a.created_at DESC, a.id DESC",
@@ -268,6 +299,7 @@ async def upload_artifacts(files: list[UploadFile] = File(...)) -> dict[str, Any
 
     indexed_items: list[dict[str, Any]] = []
     skipped = 0
+    errors: list[str] = []
 
     for up in files:
         orig_name = Path(up.filename or "image.png").name
@@ -278,13 +310,33 @@ async def upload_artifacts(files: list[UploadFile] = File(...)) -> dict[str, Any
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         safe_stem = Path(orig_name).stem[:64]
         dest = import_dir / f"{safe_stem}_{stamp}_{uuid.uuid4().hex[:5]}{ext}"
-        content = await up.read()
-        dest.write_bytes(content)
-        res = index_single_file(dest, folder_id=folder_id, source_engine="uploaded")
-        if res:
-            indexed_items.append({"id": res["id"], "file_name": dest.name})
+        written = 0
+        too_large = False
+        try:
+            with open(dest, "wb") as out_f:
+                while True:
+                    chunk = await up.read(65536)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > MAX_UPLOAD_BYTES:
+                        too_large = True
+                        break
+                    out_f.write(chunk)
+            if too_large:
+                dest.unlink(missing_ok=True)
+                skipped += 1
+                errors.append(f"{orig_name} 超过 100 MB 单文件上传上限，已跳过")
+                continue
+            res = index_single_file(dest, folder_id=folder_id, source_engine="uploaded")
+            if res:
+                indexed_items.append({"id": res["id"], "file_name": dest.name})
+        except Exception as exc:
+            dest.unlink(missing_ok=True)
+            skipped += 1
+            errors.append(f"{orig_name}: {exc}")
 
-    return {"uploaded": len(indexed_items), "skipped": skipped, "items": indexed_items}
+    return {"uploaded": len(indexed_items), "skipped": skipped, "items": indexed_items, "errors": errors[:20]}
 
 
 @router.patch("/{artifact_id}")
@@ -340,9 +392,11 @@ def delete_artifact(artifact_id: int, permanent: bool = False) -> dict[str, Any]
             raise HTTPException(status_code=404, detail="产物不存在")
         if permanent:
             fp = Path(row["file_path"])
-            fp.unlink(missing_ok=True)
+            ok, freed, err = _safe_unlink_file(fp, int(row["file_size"]))
+            if not ok:
+                raise HTTPException(status_code=409, detail=f"无法删除本地文件（可能正被其他程序占用）: {err}")
             conn.execute("DELETE FROM artifacts WHERE id = ?", (artifact_id,))
-            return {"ok": True, "permanent": True, "freed_bytes": int(row["file_size"])}
+            return {"ok": True, "permanent": True, "freed_bytes": freed}
         now = utc_now()
         conn.execute(
             "UPDATE artifacts SET is_trashed = 1, trashed_at = ?, updated_at = ? WHERE id = ?",
@@ -376,7 +430,8 @@ def reveal_artifact_in_explorer(artifact_id: int) -> dict[str, Any]:
     sys_name = platform.system()
     try:
         if sys_name == "Windows":
-            subprocess.Popen(["explorer", "/select,", str(fp)])
+            # No space between /select, and path so Windows Explorer handles paths containing spaces!
+            subprocess.Popen(["explorer", f"/select,{fp}"])
         elif sys_name == "Darwin":
             subprocess.Popen(["open", "-R", str(fp)])
         else:
@@ -445,59 +500,69 @@ def batch_action(payload: BatchArtifactAction) -> dict[str, Any]:
         return {"ok": True, "action": payload.action, "affected": affected, "saved_bytes": saved_bytes, "errors": errors}
 
     with db_session() as conn:
-        placeholders = ",".join("?" for _ in payload.ids)
-        if payload.action == "favorite":
-            cur = conn.execute(f"UPDATE artifacts SET is_favorite = 1, updated_at = ? WHERE id IN ({placeholders})", [now, *payload.ids])
-            affected = cur.rowcount
-        elif payload.action == "unfavorite":
-            cur = conn.execute(f"UPDATE artifacts SET is_favorite = 0, updated_at = ? WHERE id IN ({placeholders})", [now, *payload.ids])
-            affected = cur.rowcount
-        elif payload.action == "trash":
-            cur = conn.execute(
-                f"UPDATE artifacts SET is_trashed = 1, trashed_at = ?, updated_at = ? WHERE id IN ({placeholders})",
-                [now, now, *payload.ids],
-            )
-            affected = cur.rowcount
-        elif payload.action == "restore":
-            cur = conn.execute(
-                f"UPDATE artifacts SET is_trashed = 0, trashed_at = NULL, updated_at = ? WHERE id IN ({placeholders})",
-                [now, *payload.ids],
-            )
-            affected = cur.rowcount
-        elif payload.action == "set_album":
-            cur = conn.execute(
-                f"UPDATE artifacts SET album_id = ?, updated_at = ? WHERE id IN ({placeholders})",
-                [payload.album_id, now, *payload.ids],
-            )
-            affected = cur.rowcount
-        elif payload.action == "delete_permanent":
-            rows = conn.execute(
-                f"SELECT id, file_path, file_size FROM artifacts WHERE id IN ({placeholders})", payload.ids
-            ).fetchall()
-            for r in rows:
-                try:
-                    Path(r["file_path"]).unlink(missing_ok=True)
-                    freed_bytes += int(r["file_size"])
-                except OSError as exc:
-                    errors.append(str(exc))
-            cur = conn.execute(f"DELETE FROM artifacts WHERE id IN ({placeholders})", payload.ids)
-            affected = cur.rowcount
+        for batch in _chunked(payload.ids):
+            placeholders = ",".join("?" for _ in batch)
+            if payload.action == "favorite":
+                cur = conn.execute(f"UPDATE artifacts SET is_favorite = 1, updated_at = ? WHERE id IN ({placeholders})", [now, *batch])
+                affected += cur.rowcount
+            elif payload.action == "unfavorite":
+                cur = conn.execute(f"UPDATE artifacts SET is_favorite = 0, updated_at = ? WHERE id IN ({placeholders})", [now, *batch])
+                affected += cur.rowcount
+            elif payload.action == "trash":
+                cur = conn.execute(
+                    f"UPDATE artifacts SET is_trashed = 1, trashed_at = ?, updated_at = ? WHERE id IN ({placeholders})",
+                    [now, now, *batch],
+                )
+                affected += cur.rowcount
+            elif payload.action == "restore":
+                cur = conn.execute(
+                    f"UPDATE artifacts SET is_trashed = 0, trashed_at = NULL, updated_at = ? WHERE id IN ({placeholders})",
+                    [now, *batch],
+                )
+                affected += cur.rowcount
+            elif payload.action == "set_album":
+                cur = conn.execute(
+                    f"UPDATE artifacts SET album_id = ?, updated_at = ? WHERE id IN ({placeholders})",
+                    [payload.album_id, now, *batch],
+                )
+                affected += cur.rowcount
+            elif payload.action == "delete_permanent":
+                rows = conn.execute(
+                    f"SELECT id, file_path, file_size FROM artifacts WHERE id IN ({placeholders})", batch
+                ).fetchall()
+                deleted_ids: list[int] = []
+                for r in rows:
+                    ok, freed, err = _safe_unlink_file(Path(r["file_path"]), int(r["file_size"]))
+                    if ok:
+                        deleted_ids.append(int(r["id"]))
+                        freed_bytes += freed
+                    elif err:
+                        errors.append(err)
+                if deleted_ids:
+                    del_ph = ",".join("?" for _ in deleted_ids)
+                    cur = conn.execute(f"DELETE FROM artifacts WHERE id IN ({del_ph})", deleted_ids)
+                    affected += cur.rowcount
 
-    return {"ok": True, "action": payload.action, "affected": affected, "freed_bytes": freed_bytes, "errors": errors}
+    return {"ok": True, "action": payload.action, "affected": affected, "freed_bytes": freed_bytes, "errors": errors[:20]}
 
 
 @router.post("/empty-trash")
 def empty_trash() -> dict[str, Any]:
     deleted = 0
     freed_bytes = 0
+    errors: list[str] = []
     with db_session() as conn:
         rows = conn.execute("SELECT id, file_path, file_size FROM artifacts WHERE is_trashed = 1").fetchall()
+        deleted_ids: list[int] = []
         for r in rows:
-            try:
-                Path(r["file_path"]).unlink(missing_ok=True)
-                freed_bytes += int(r["file_size"])
-            except OSError:
-                pass
-            deleted += 1
-        conn.execute("DELETE FROM artifacts WHERE is_trashed = 1")
-    return {"ok": True, "deleted": deleted, "freed_bytes": freed_bytes}
+            ok, freed, err = _safe_unlink_file(Path(r["file_path"]), int(r["file_size"]))
+            if ok:
+                deleted_ids.append(int(r["id"]))
+                freed_bytes += freed
+                deleted += 1
+            elif err:
+                errors.append(err)
+        for batch in _chunked(deleted_ids):
+            ph = ",".join("?" for _ in batch)
+            conn.execute(f"DELETE FROM artifacts WHERE id IN ({ph})", batch)
+    return {"ok": True, "deleted": deleted, "freed_bytes": freed_bytes, "errors": errors[:20]}

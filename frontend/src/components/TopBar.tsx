@@ -1,4 +1,5 @@
 import {
+  BookOpenText,
   Broom,
   Cpu,
   GearSix,
@@ -29,6 +30,7 @@ const NAV_ITEMS: Array<{ id: ActiveTab; label: string; icon: typeof Sparkle }> =
   { id: 'artifacts', label: '产物管理', icon: Images },
   { id: 'system', label: '引擎与存储', icon: HardDrives },
   { id: 'settings', label: '用户设置', icon: GearSix },
+  { id: 'guide', label: '入门教程', icon: BookOpenText },
 ]
 
 export function TopBar({

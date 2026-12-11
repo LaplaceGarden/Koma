@@ -10,8 +10,8 @@ import {
   Trash,
   X,
 } from '@phosphor-icons/react'
-import { useState, type KeyboardEvent } from 'react'
-import { composePromptString, parseRawPromptToChips } from '../api/client'
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { composePromptString, lookupPromptTag, parseRawPromptToChips } from '../api/client'
 import type { ColorToken, PromptTag, PromptTagChip } from '../types'
 
 interface PromptRibbonProps {
@@ -49,13 +49,24 @@ export function PromptRibbon({
   const [inputValue, setInputValue] = useState('')
   const [rawMode, setRawMode] = useState(false)
   const [rawDraft, setRawDraft] = useState('')
+  const localRawEditRef = useRef(false)
+
+  // Keep rawDraft synced when presets/artifacts update chips externally while rawMode is open
+  useEffect(() => {
+    if (!rawMode) return
+    if (localRawEditRef.current) {
+      localRawEditRef.current = false
+      return
+    }
+    setRawDraft(composePromptString(chips))
+  }, [chips, rawMode])
 
   const fallbackColor: ColorToken = polarity === 'negative' ? 'red' : 'cyan'
 
   const addFromInput = () => {
     const trimmed = inputValue.trim()
     if (!trimmed) return
-    const parsed = parseRawPromptToChips(trimmed, tagLookup)
+    const parsed = parseRawPromptToChips(trimmed, tagLookup, polarity)
     if (!parsed.length) return
     const existingKeys = new Set(chips.map((c) => c.text.toLowerCase()))
     const merged = [...chips]
@@ -109,10 +120,16 @@ export function PromptRibbon({
       setRawDraft(composePromptString(chips))
       setRawMode(true)
     } else {
-      const parsed = parseRawPromptToChips(rawDraft, tagLookup)
+      const parsed = parseRawPromptToChips(rawDraft, tagLookup, polarity)
       onChange(parsed)
       setRawMode(false)
     }
+  }
+
+  const handleRawDraftChange = (val: string) => {
+    setRawDraft(val)
+    localRawEditRef.current = true
+    onChange(parseRawPromptToChips(val, tagLookup, polarity))
   }
 
   const compiled = composePromptString(chips)
@@ -186,13 +203,13 @@ export function PromptRibbon({
         <div className="space-y-2">
           <textarea
             value={rawDraft}
-            onChange={(e) => setRawDraft(e.target.value)}
+            onChange={(e) => handleRawDraftChange(e.target.value)}
             rows={3}
             className="input-control w-full p-2.5 font-mono text-xs resize-y"
             placeholder="粘贴逗号分隔的 Booru Tag，支持权重写法如 (silver hair:1.2)..."
           />
           <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--text-muted)' }}>
-            <span>支持 (tag:1.2) 权重语法，点击右上角「应用为标签」自动切回积木视图。</span>
+            <span>已实时同步至工作台，支持 (tag:1.2) 权重语法，点击右上角「切回标签」可按积木微调。</span>
           </div>
         </div>
       ) : (
@@ -204,7 +221,7 @@ export function PromptRibbon({
           }}
         >
           {chips.map((chip, idx) => {
-            const libMatch = tagLookup.get(chip.text.toLowerCase())
+            const libMatch = lookupPromptTag(tagLookup, chip.text, polarity)
             const tok = chip.color_token || libMatch?.color_token || fallbackColor
             const zh = chip.label_zh || libMatch?.label_zh
             const hasWeight = Math.abs(chip.weight - 1.0) >= 0.01

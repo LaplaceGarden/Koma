@@ -1,5 +1,5 @@
 import { ArrowsLeftRight, X } from '@phosphor-icons/react'
-import { formatBytes } from '../api/client'
+import { formatBytes, parseRawPromptToChips } from '../api/client'
 import type { Artifact } from '../types'
 
 interface CompareModalProps {
@@ -22,8 +22,10 @@ export function CompareModal({ left, right, onClose }: CompareModalProps) {
     { label: '体积 / 格式', a: `${formatBytes(left.file_size)} (${left.file_ext})`, b: `${formatBytes(right.file_size)} (${right.file_ext})` },
   ]
 
-  const tagsA = new Set(left.prompt.split(',').map((s) => s.trim()).filter(Boolean))
-  const tagsB = new Set(right.prompt.split(',').map((s) => s.trim()).filter(Boolean))
+  const fmtChip = (c: { text: string; weight: number }) =>
+    Math.abs(c.weight - 1) >= 0.01 ? `(${c.text}:${c.weight})` : c.text
+  const tagsA = new Set(parseRawPromptToChips(left.prompt).map(fmtChip))
+  const tagsB = new Set(parseRawPromptToChips(right.prompt).map(fmtChip))
   const onlyA = Array.from(tagsA).filter((t) => !tagsB.has(t))
   const onlyB = Array.from(tagsB).filter((t) => !tagsA.has(t))
 

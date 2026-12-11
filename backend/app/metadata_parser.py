@@ -12,11 +12,25 @@ _A1111_KV_RE = re.compile(r'([A-Za-z0-9_ \-/]+?):\s*("[^"]*"|[^,]+)(?:,\s*|$)')
 _WEIGHT_TAG_RE = re.compile(r"^\((.+?):([0-9]+(?:\.[0-9]+)?)\)$")
 
 
+def _has_outer_wrapping_parens(text: str) -> bool:
+    """Return True only when the leading '(' pairs directly with the trailing ')' across the whole string."""
+    if len(text) < 3 or not (text.startswith("(") and text.endswith(")")):
+        return False
+    depth = 0
+    for idx, ch in enumerate(text):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0 and idx < len(text) - 1:
+                return False
+    return depth == 0
+
+
 def parse_weighted_prompt_tags(raw_prompt: str) -> list[dict[str, Any]]:
     """Split a Booru comma-separated prompt string into structured tags with weights."""
     if not raw_prompt or not raw_prompt.strip():
         return []
-    # Respect parentheses while splitting by comma/newline
     tokens: list[str] = []
     buf: list[str] = []
     depth = 0
@@ -43,19 +57,24 @@ def parse_weighted_prompt_tags(raw_prompt: str) -> list[dict[str, Any]]:
     for raw in tokens:
         weight = 1.0
         text = raw.strip()
-        # Handle ((tag)) or (tag:1.2)
-        m = _WEIGHT_TAG_RE.match(text)
-        if m:
-            text = m.group(1).strip()
-            try:
-                weight = round(float(m.group(2)), 2)
-            except ValueError:
-                weight = 1.0
-        elif text.startswith("(") and text.endswith(")") and len(text) > 2:
-            inner = text[1:-1].strip()
-            if inner:
+        # Loop-unwrap nested weighting parentheses like ((masterpiece)) or ((silver hair:1.2))
+        while _has_outer_wrapping_parens(text):
+            m = _WEIGHT_TAG_RE.match(text)
+            if m:
+                inner = m.group(1).strip()
+                try:
+                    explicit = float(m.group(2))
+                except ValueError:
+                    explicit = 1.0
+                weight *= explicit
                 text = inner
-                weight = 1.1
+            else:
+                inner = text[1:-1].strip()
+                if not inner:
+                    break
+                weight *= 1.1
+                text = inner
+
         text = re.sub(r"\s+", " ", text).strip()
         if not text:
             continue
@@ -63,7 +82,7 @@ def parse_weighted_prompt_tags(raw_prompt: str) -> list[dict[str, Any]]:
         if key in seen:
             continue
         seen.add(key)
-        results.append({"text": text, "weight": max(0.1, min(3.0, weight))})
+        results.append({"text": text, "weight": round(max(0.1, min(3.0, weight)), 2)})
     return results
 
 
@@ -81,7 +100,8 @@ def compose_prompt_string(
             continue
         weight = float(item.get("weight", 1.0))
         if abs(weight - 1.0) >= 0.01:
-            parts.append(f"({text}:{weight:.2f})".rstrip("0").replace(".0)", ")"))
+            w_str = f"{weight:.2f}".rstrip("0").rstrip(".")
+            parts.append(f"({text}:{w_str})")
         else:
             parts.append(text)
     tag_str = ", ".join(parts)
@@ -412,7 +432,10 @@ def extract_image_metadata(file_path: Path) -> dict[str, Any]:
                             ):
                                 if key in payload:
                                     result[key] = payload[key]
-                            result["raw_metadata"] = desc
+                            if isinstance(payload.get("raw_metadata"), str) and payload["raw_metadata"].strip():
+                                result["raw_metadata"] = payload["raw_metadata"]
+                            else:
+                                result["raw_metadata"] = desc
                             return result
                     except Exception:
                         parsed = _extract_a1111_parameters(desc)
@@ -440,53 +463,125 @@ def build_png_metadata(
     denoise: float = 1.0,
     loras: list[dict[str, Any]] | None = None,
     natural_prompt: str = "",
+    clip_name: str = "qwen_3_06b_base.safetensors",
+    clip_type: str = "qwen_image",
+    vae_name: str = "qwen_image_vae.safetensors",
 ) -> PngImagePlugin.PngInfo:
-    """Create a PngInfo containing both ComfyUI-compatible JSON and A1111 parameters text."""
+    """Create a PngInfo containing both valid ComfyUI API JSON and A1111 parameters text."""
     pnginfo = PngImagePlugin.PngInfo()
+    graph: dict[str, Any] = {}
+    next_id = 1
 
-    graph: dict[str, Any] = {
-        "1": {
-            "class_type": "UNETLoader" if model_arch.startswith("anima") else "CheckpointLoaderSimple",
-            "inputs": (
-                {"unet_name": model_name, "weight_dtype": "default"}
-                if model_arch.startswith("anima")
-                else {"ckpt_name": model_name}
-            ),
-        },
-        "2": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["1", 1]}},
-        "3": {"class_type": "CLIPTextEncode", "inputs": {"text": negative_prompt, "clip": ["1", 1]}},
-        "4": {"class_type": "EmptyLatentImage", "inputs": {"width": width, "height": height, "batch_size": 1}},
-        "5": {
-            "class_type": "KSampler",
+    def alloc() -> str:
+        nonlocal next_id
+        nid = str(next_id)
+        next_id += 1
+        return nid
+
+    if model_arch.startswith("anima"):
+        unet_id = alloc()
+        clip_id = alloc()
+        vae_id = alloc()
+        graph[unet_id] = {
+            "class_type": "UNETLoader",
+            "_meta": {"title": "Load Diffusion Model (Anima)"},
+            "inputs": {"unet_name": model_name, "weight_dtype": "default"},
+        }
+        graph[clip_id] = {
+            "class_type": "CLIPLoader",
+            "_meta": {"title": "Load Text Encoder (Qwen)"},
+            "inputs": {"clip_name": clip_name or "qwen_3_06b_base.safetensors", "type": clip_type or "qwen_image"},
+        }
+        graph[vae_id] = {
+            "class_type": "VAELoader",
+            "_meta": {"title": "Load VAE"},
+            "inputs": {"vae_name": vae_name or "qwen_image_vae.safetensors"},
+        }
+        model_ref: list[Any] = [unet_id, 0]
+        clip_ref: list[Any] = [clip_id, 0]
+        vae_ref: list[Any] = [vae_id, 0]
+    else:
+        ckpt_id = alloc()
+        graph[ckpt_id] = {
+            "class_type": "CheckpointLoaderSimple",
+            "_meta": {"title": "Load Checkpoint"},
+            "inputs": {"ckpt_name": model_name},
+        }
+        model_ref = [ckpt_id, 0]
+        clip_ref = [ckpt_id, 1]
+        vae_ref = [ckpt_id, 2]
+
+    for lora in loras or []:
+        lname = str(lora.get("name", "")).strip()
+        if not lname:
+            continue
+        lid = alloc()
+        graph[lid] = {
+            "class_type": "LoraLoader",
             "inputs": {
-                "seed": seed,
-                "steps": steps,
-                "cfg": cfg,
-                "sampler_name": sampler,
-                "scheduler": scheduler,
-                "denoise": denoise,
-                "model": ["1", 0],
-                "positive": ["2", 0],
-                "negative": ["3", 0],
-                "latent_image": ["4", 0],
+                "lora_name": lname,
+                "strength_model": float(lora.get("strength_model", 0.8)),
+                "strength_clip": float(lora.get("strength_clip", 0.8)),
+                "model": model_ref,
+                "clip": clip_ref,
             },
-        },
-        "_koma": {
-            "model_arch": model_arch,
-            "natural_prompt": natural_prompt,
-            "loras": loras or [],
+        }
+        model_ref = [lid, 0]
+        clip_ref = [lid, 1]
+
+    pos_id = alloc()
+    neg_id = alloc()
+    latent_id = alloc()
+    sampler_id = alloc()
+    decode_id = alloc()
+    save_id = alloc()
+
+    graph[pos_id] = {
+        "class_type": "CLIPTextEncode",
+        "_meta": {"title": "Positive Prompt"},
+        "inputs": {"text": prompt, "clip": clip_ref},
+    }
+    graph[neg_id] = {
+        "class_type": "CLIPTextEncode",
+        "_meta": {"title": "Negative Prompt"},
+        "inputs": {"text": negative_prompt, "clip": clip_ref},
+    }
+    graph[latent_id] = {
+        "class_type": "EmptyLatentImage",
+        "_meta": {"title": "Empty Latent Image"},
+        "inputs": {"width": width, "height": height, "batch_size": 1},
+    }
+    graph[sampler_id] = {
+        "class_type": "KSampler",
+        "_meta": {"title": "KSampler"},
+        "inputs": {
+            "seed": seed,
+            "steps": steps,
+            "cfg": cfg,
+            "sampler_name": sampler,
+            "scheduler": scheduler,
+            "denoise": denoise,
+            "model": model_ref,
+            "positive": [pos_id, 0],
+            "negative": [neg_id, 0],
+            "latent_image": [latent_id, 0],
         },
     }
-    if loras:
-        for idx, lora in enumerate(loras, start=10):
-            graph[str(idx)] = {
-                "class_type": "LoraLoader",
-                "inputs": {
-                    "lora_name": lora.get("name", ""),
-                    "strength_model": lora.get("strength_model", 0.8),
-                    "strength_clip": lora.get("strength_clip", 0.8),
-                },
-            }
+    graph[decode_id] = {
+        "class_type": "VAEDecode",
+        "_meta": {"title": "VAE Decode"},
+        "inputs": {"samples": [sampler_id, 0], "vae": vae_ref},
+    }
+    graph[save_id] = {
+        "class_type": "SaveImage",
+        "_meta": {"title": "Save Image"},
+        "inputs": {"filename_prefix": f"Koma/{model_arch}", "images": [decode_id, 0]},
+    }
+    graph["_koma"] = {
+        "model_arch": model_arch,
+        "natural_prompt": natural_prompt,
+        "loras": loras or [],
+    }
 
     pnginfo.add_text("prompt", json.dumps(graph, ensure_ascii=False))
     a1111_text = (
