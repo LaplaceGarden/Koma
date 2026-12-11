@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="monokai">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Koma — 本地 AI 生图工作台</title>
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem('koma-ui-prefs');
+          if (raw) {
+            var p = JSON.parse(raw);
+            if (p.theme) document.documentElement.setAttribute('data-theme', p.theme);
+            if (p.fontSize) document.documentElement.style.setProperty('--ui-font-size', p.fontSize + 'px');
+            if (p.monoScale) document.documentElement.style.setProperty('--mono-scale', String(p.monoScale / 100));
+          } else {
+            var legacy = localStorage.getItem('koma-theme');
+            if (legacy) document.documentElement.setAttribute('data-theme', legacy);
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-CLg1JBOH.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-CxenUVuW.css">
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>

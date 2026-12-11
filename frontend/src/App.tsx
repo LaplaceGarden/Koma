@@ -1,0 +1,346 @@
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { api, parseRawPromptToChips } from './api/client'
+import { LightboxModal } from './components/LightboxModal'
+import { TopBar } from './components/TopBar'
+import { usePreferences } from './hooks/usePreferences'
+import { useToast } from './hooks/useToast'
+import { ArtifactsPage } from './pages/ArtifactsPage'
+import { SettingsPage } from './pages/SettingsPage'
+import { StudioPage } from './pages/StudioPage'
+import { SystemPage } from './pages/SystemPage'
+import { TagsPage } from './pages/TagsPage'
+import type {
+  ActiveTab,
+  Album,
+  Artifact,
+  ComfyWorkflow,
+  ModelArch,
+  PromptPreset,
+  PromptTag,
+  StudioDraftPayload,
+  SystemStatus,
+  TagCategory,
+} from './types'
+
+export default function App() {
+  const { prefs, updatePrefs, toggleDarkLight, resetPrefs, themeMeta, isDark } = usePreferences()
+  const { toasts, push, dismiss } = useToast()
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>('studio')
+  const [categories, setCategories] = useState<TagCategory[]>([])
+  const [tags, setTags] = useState<PromptTag[]>([])
+  const [presets, setPresets] = useState<PromptPreset[]>([])
+  const [workflows, setWorkflows] = useState<ComfyWorkflow[]>([])
+  const [albums, setAlbums] = useState<Album[]>([])
+  const [status, setStatus] = useState<SystemStatus | null>(null)
+  const [freeingVram, setFreeingVram] = useState(false)
+
+  // Cross-tab bridges
+  const [studioDraft, setStudioDraft] = useState<StudioDraftPayload | null>(null)
+  const [galleryRefreshSignal, setGalleryRefreshSignal] = useState(0)
+
+  // Shared Lightbox state
+  const [lightboxId, setLightboxId] = useState<number | null>(null)
+  const [lightboxList, setLightboxList] = useState<Artifact[]>([])
+
+  const tagLookup = useMemo(() => {
+    const map = new Map<string, PromptTag>()
+    for (const t of tags) map.set(t.text.toLowerCase(), t)
+    return map
+  }, [tags])
+
+  const loadTagData = useCallback(async () => {
+    try {
+      const [cats, tagList, presetList, albumList] = await Promise.all([
+        api.getCategories(),
+        api.getTags({ sort: 'popular' }),
+        api.getPresets(),
+        api.getAlbums(),
+      ])
+      setCategories(cats)
+      setTags(tagList)
+      setPresets(presetList)
+      setAlbums(albumList)
+    } catch {
+      // ignore transient startup
+    }
+  }, [])
+
+  const loadWorkflows = useCallback(async () => {
+    try {
+      const wfs = await api.getWorkflows()
+      setWorkflows(wfs)
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  const loadStatus = useCallback(async () => {
+    try {
+      const st = await api.getSystemStatus()
+      setStatus(st)
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  useEffect(() => {
+    loadTagData()
+    loadWorkflows()
+    loadStatus()
+    const timer = window.setInterval(() => {
+      if (!document.hidden) loadStatus()
+    }, 12000)
+    return () => window.clearInterval(timer)
+  }, [loadTagData, loadWorkflows, loadStatus])
+
+  const handleRefreshSystemAndGallery = useCallback(() => {
+    loadStatus()
+    setGalleryRefreshSignal((n) => n + 1)
+  }, [loadStatus])
+
+  const handleFreeVram = async () => {
+    setFreeingVram(true)
+    try {
+      await api.freeComfyVram()
+      push('已通知 ComfyUI 卸载模型缓存并释放显存', 'success')
+      loadStatus()
+    } catch (err) {
+      push((err as Error).message, 'error')
+    } finally {
+      setFreeingVram(false)
+    }
+  }
+
+  const handleReuseArtifactInStudio = (art: Artifact) => {
+    let posText = art.prompt || ''
+    const natText = art.natural_prompt || ''
+    if (natText && posText.endsWith(natText)) {
+      posText = posText.slice(0, posText.length - natText.length).replace(/,\s*$/, '')
+    }
+    const posChips = parseRawPromptToChips(posText, tagLookup)
+    const negChips = parseRawPromptToChips(art.negative_prompt || '', tagLookup)
+    const arch: ModelArch =
+      art.model_arch === 'anima_turbo'
+        ? 'anima_turbo'
+        : art.model_arch === 'anima'
+          ? 'anima'
+          : 'illustrious'
+
+    setStudioDraft({
+      mode: 'replace',
+      model_arch: arch,
+      model_name: art.model_name || undefined,
+      positive_tags: posChips.length ? posChips : undefined,
+      natural_prompt: natText,
+      negative_tags: negChips.length ? negChips : undefined,
+      steps: art.steps ?? undefined,
+      cfg: art.cfg ?? undefined,
+      width: art.width > 0 ? art.width : undefined,
+      height: art.height > 0 ? art.height : undefined,
+      sampler: art.sampler || undefined,
+      scheduler: art.scheduler || undefined,
+      denoise: art.denoise ?? undefined,
+      seed: art.seed && !Number.isNaN(Number(art.seed)) ? Number(art.seed) : -1,
+      loras: art.loras?.length
+        ? art.loras.map((l) => ({
+            name: l.name,
+            strength_model: l.strength_model ?? 0.8,
+            strength_clip: l.strength_clip ?? 0.8,
+            enabled: true,
+          }))
+        : undefined,
+    })
+    setActiveTab('studio')
+    push('已将产物提示词与采样参数复用到生图工作台', 'success')
+  }
+
+  const handleSendTagsToStudio = (selectedTags: PromptTag[]) => {
+    const pos = selectedTags
+      .filter((t) => t.polarity === 'positive')
+      .map((t) => ({
+        text: t.text,
+        weight: t.default_weight,
+        muted: false,
+        label_zh: t.label_zh,
+        color_token: t.color_token,
+      }))
+    const neg = selectedTags
+      .filter((t) => t.polarity === 'negative')
+      .map((t) => ({
+        text: t.text,
+        weight: t.default_weight,
+        muted: false,
+        label_zh: t.label_zh,
+        color_token: t.color_token,
+      }))
+
+    setStudioDraft({
+      mode: 'append',
+      positive_tags: pos.length ? pos : undefined,
+      negative_tags: neg.length ? neg : undefined,
+    })
+    setActiveTab('studio')
+    push(`已追加 ${selectedTags.length} 个标签到生图工作台`, 'success')
+  }
+
+  const handleApplyPresetToStudio = (preset: PromptPreset) => {
+    setStudioDraft({
+      mode: 'replace',
+      model_arch: preset.model_arch,
+      positive_tags: preset.positive_tags,
+      natural_prompt: preset.natural_prompt,
+      negative_tags: preset.negative_tags,
+      steps: preset.params.steps,
+      cfg: preset.params.cfg,
+      width: preset.params.width,
+      height: preset.params.height,
+      sampler: preset.params.sampler,
+      scheduler: preset.params.scheduler,
+      denoise: preset.params.denoise,
+      batch_size: preset.params.batch_size,
+    })
+    setActiveTab('studio')
+    push(`已载入配方「${preset.name}」`, 'success')
+  }
+
+  return (
+    <div className="h-full flex flex-col overflow-hidden" style={{ backgroundColor: 'var(--bg-canvas)' }}>
+      <TopBar
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        isDark={isDark}
+        themeLabel={themeMeta.name}
+        onToggleTheme={toggleDarkLight}
+        status={status}
+        freeingVram={freeingVram}
+        onFreeVram={handleFreeVram}
+      />
+
+      <main className="flex-1 min-h-0 overflow-hidden">
+        <div className={activeTab === 'studio' ? 'h-full' : 'hidden'}>
+          <StudioPage
+            categories={categories}
+            tags={tags}
+            presets={presets}
+            workflows={workflows}
+            incomingDraft={studioDraft}
+            onConsumeDraft={() => setStudioDraft(null)}
+            onOpenTagManager={() => setActiveTab('tags')}
+            onOpenArtifact={(id) => {
+              setLightboxList([])
+              setLightboxId(id)
+            }}
+            onRefreshTags={loadTagData}
+            onRefreshWorkflows={loadWorkflows}
+            onRefreshSystem={handleRefreshSystemAndGallery}
+            onNotify={push}
+          />
+        </div>
+
+        {activeTab === 'tags' && (
+          <TagsPage
+            categories={categories}
+            tags={tags}
+            presets={presets}
+            onRefresh={() => {
+              loadTagData()
+              loadStatus()
+            }}
+            onSendTagsToStudio={handleSendTagsToStudio}
+            onApplyPresetToStudio={handleApplyPresetToStudio}
+            onNotify={push}
+          />
+        )}
+
+        {activeTab === 'artifacts' && (
+          <ArtifactsPage
+            onOpenLightbox={(art, list) => {
+              setLightboxList(list)
+              setLightboxId(art.id)
+            }}
+            onReuseInStudio={handleReuseArtifactInStudio}
+            onRefreshSystem={loadStatus}
+            onNotify={push}
+            refreshSignal={galleryRefreshSignal}
+          />
+        )}
+
+        {activeTab === 'system' && (
+          <SystemPage
+            status={status}
+            onRefreshStatus={loadStatus}
+            onFreeVram={handleFreeVram}
+            freeingVram={freeingVram}
+            onNotify={push}
+          />
+        )}
+
+        {activeTab === 'settings' && (
+          <SettingsPage
+            prefs={prefs}
+            onUpdatePrefs={updatePrefs}
+            onResetPrefs={resetPrefs}
+            onJumpTab={setActiveTab}
+            onNotify={push}
+          />
+        )}
+      </main>
+
+      {/* Global Artifact Inspector Lightbox */}
+      <LightboxModal
+        artifactId={lightboxId}
+        artifacts={lightboxList}
+        albums={albums}
+        categories={categories}
+        onClose={() => setLightboxId(null)}
+        onNavigate={(id) => setLightboxId(id)}
+        onUpdated={() => setGalleryRefreshSignal((n) => n + 1)}
+        onDeleted={() => {
+          setGalleryRefreshSignal((n) => n + 1)
+          loadStatus()
+        }}
+        onReuseInStudio={handleReuseArtifactInStudio}
+        onWorkflowExtracted={loadWorkflows}
+        onNotify={push}
+      />
+
+      {/* Lightweight Toast Stack (below TopBar) */}
+      {toasts.length > 0 && (
+        <div className="fixed top-16 right-4 z-[60] flex flex-col gap-2 max-w-sm pointer-events-none">
+          {toasts.map((t) => (
+            <div
+              key={t.id}
+              onClick={() => dismiss(t.id)}
+              className="pointer-events-auto cursor-pointer px-3.5 py-2.5 rounded-lg border text-xs font-medium flex items-center gap-2"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                borderColor:
+                  t.kind === 'error'
+                    ? 'var(--tok-red)'
+                    : t.kind === 'success'
+                      ? 'var(--tok-green)'
+                      : 'var(--tok-cyan)',
+                color: 'var(--text-primary)',
+                boxShadow: 'var(--shadow-md)',
+              }}
+            >
+              <span
+                className="w-2 h-2 rounded-full shrink-0"
+                style={{
+                  backgroundColor:
+                    t.kind === 'error'
+                      ? 'var(--tok-red)'
+                      : t.kind === 'success'
+                        ? 'var(--tok-green)'
+                        : 'var(--tok-cyan)',
+                }}
+              />
+              <span>{t.message}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}

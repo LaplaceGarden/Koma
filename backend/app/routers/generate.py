@@ -1,0 +1,460 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import random
+import uuid
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import StreamingResponse
+
+from ..comfy_client import ComfyUIClient, apply_workflow_bindings, inspect_comfy_workflow
+from ..config import DEFAULT_OUTPUT_DIR, ensure_dirs
+from ..db import db_session, get_settings, utc_now
+from ..metadata_parser import compose_prompt_string
+from ..sandbox_engine import run_sandbox_generation
+from ..schemas import GenerateRequest
+from ..storage_service import index_single_file
+
+router = APIRouter(prefix="/api/generate", tags=["generate"])
+
+# Lightweight pub-sub broker for live job progress SSE
+_sse_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+_active_tasks: dict[str, asyncio.Task[Any]] = {}
+
+
+async def _broadcast(event_type: str, payload: dict[str, Any]) -> None:
+    msg = {"event": event_type, "data": payload}
+    dead: list[asyncio.Queue[dict[str, Any]]] = []
+    for q in list(_sse_subscribers):
+        try:
+            q.put_nowait(msg)
+        except asyncio.QueueFull:
+            dead.append(q)
+    for q in dead:
+        _sse_subscribers.discard(q)
+
+
+def _update_job(job_id: str, **fields: Any) -> None:
+    if not fields:
+        return
+    cols = ", ".join(f"{k} = ?" for k in fields.keys())
+    vals = list(fields.values()) + [job_id]
+    with db_session() as conn:
+        conn.execute(f"UPDATE generation_jobs SET {cols} WHERE id = ?", vals)
+
+
+def _serialize_job(row: Any) -> dict[str, Any]:
+    d = dict(row)
+    return {
+        "id": d["id"],
+        "engine": d["engine"],
+        "model_arch": d["model_arch"],
+        "status": d["status"],
+        "progress": float(d["progress"] or 0.0),
+        "current_step": int(d["current_step"] or 0),
+        "total_steps": int(d["total_steps"] or 0),
+        "prompt": d["prompt"],
+        "negative_prompt": d["negative_prompt"],
+        "params": json.loads(d["params_json"] or "{}"),
+        "comfy_prompt_id": d["comfy_prompt_id"],
+        "artifact_ids": json.loads(d["artifact_ids_json"] or "[]"),
+        "error_message": d["error_message"],
+        "created_at": d["created_at"],
+        "finished_at": d["finished_at"],
+    }
+
+
+def _bump_tag_usage(tags: list[dict[str, Any]]) -> None:
+    names = [str(t.get("text", "")).strip().lower() for t in tags if not t.get("muted") and str(t.get("text", "")).strip()]
+    if not names:
+        return
+    with db_session() as conn:
+        for name in names:
+            conn.execute("UPDATE prompt_tags SET use_count = use_count + 1 WHERE LOWER(text) = ?", (name,))
+
+
+@router.get("/resources")
+async def get_generation_resources() -> dict[str, Any]:
+    settings = get_settings()
+    comfy_url = settings.get("comfyui_url", "http://127.0.0.1:8188")
+    client = ComfyUIClient(comfy_url)
+    health = await client.check_health(timeout=1.8)
+
+    if health["connected"]:
+        resources = await client.get_available_resources()
+    else:
+        resources = {
+            "checkpoints": [
+                "illustriousXL_v10.safetensors",
+                "waiNSFWIllustrious_v140.safetensors",
+                "hassakuXLIllustrious_v21.safetensors",
+            ],
+            "unets": [
+                "anima_aesthetic_v1.safetensors",
+                "anima_base_v1.safetensors",
+                "anima_turbo_v1.safetensors",
+            ],
+            "clips": ["qwen_3_06b_base.safetensors", "qwen_2.5_vl_7b_fp8.safetensors"],
+            "clip_types": ["qwen_image", "anima", "stable_diffusion", "sdxl"],
+            "vaes": ["qwen_image_vae.safetensors", "sdxl_vae.safetensors"],
+            "loras": ["anime_lineart_boost.safetensors", "lighting_cinematic_v2.safetensors"],
+            "samplers": [
+                "euler_ancestral",
+                "euler",
+                "dpmpp_2m",
+                "dpmpp_2m_sde",
+                "dpmpp_sde",
+                "uni_pc",
+                "res_multistep",
+            ],
+            "schedulers": ["normal", "karras", "simple", "sgm_uniform", "exponential", "beta"],
+        }
+
+    return {
+        "comfyui": health,
+        "engine_mode": settings.get("engine_mode", "auto"),
+        "resources": resources,
+    }
+
+
+def _resolve_workflow_graph(
+    client: ComfyUIClient,
+    req: GenerateRequest,
+    positive_prompt: str,
+    negative_prompt: str,
+    seed: int,
+) -> dict[str, Any]:
+    """Build workflow graph either from a saved ComfyUI Workflow ID (with smart bindings), pasted JSON, or built-in arch."""
+    if req.workflow_id is not None:
+        with db_session() as conn:
+            row = conn.execute(
+                "SELECT id, workflow_json, bindings_json FROM comfy_workflows WHERE id = ?",
+                (req.workflow_id,),
+            ).fetchone()
+            if not row:
+                raise ValueError("所选 ComfyUI 工作流不存在")
+            base_wf = json.loads(row["workflow_json"])
+            stored_bindings = json.loads(row["bindings_json"] or "{}")
+            conn.execute("UPDATE comfy_workflows SET use_count = use_count + 1 WHERE id = ?", (req.workflow_id,))
+        merged_bindings = {**stored_bindings, **(req.workflow_bindings or {})}
+        return apply_workflow_bindings(base_wf, merged_bindings, req, positive_prompt, negative_prompt, seed)
+
+    if req.model_arch == "custom" and req.custom_workflow_json:
+        inspected = inspect_comfy_workflow(req.custom_workflow_json)
+        bindings = {**inspected["bindings"], **(req.workflow_bindings or {})}
+        return apply_workflow_bindings(inspected["workflow"], bindings, req, positive_prompt, negative_prompt, seed)
+
+    return client.build_workflow(req, positive_prompt, negative_prompt, seed)
+
+
+@router.post("/preview-workflow")
+def preview_workflow(req: GenerateRequest) -> dict[str, Any]:
+    pos = req.raw_positive_override if req.raw_positive_override is not None else compose_prompt_string(
+        [t.model_dump() for t in req.positive_tags], req.natural_prompt
+    )
+    neg = req.raw_negative_override if req.raw_negative_override is not None else compose_prompt_string(
+        [t.model_dump() for t in req.negative_tags]
+    )
+    seed = req.seed if req.seed >= 0 else random.randint(1, 2**31 - 1)
+    client = ComfyUIClient(get_settings().get("comfyui_url", "http://127.0.0.1:8188"))
+    try:
+        workflow = _resolve_workflow_graph(client, req, pos, neg, seed)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"工作流 JSON 解析失败: {exc}")
+    return {"seed": seed, "positive_prompt": pos, "negative_prompt": neg, "workflow": workflow}
+
+
+async def _run_job_task(
+    job_id: str,
+    req: GenerateRequest,
+    resolved_engine: str,
+    positive_prompt: str,
+    negative_prompt: str,
+    seed: int,
+) -> None:
+    try:
+        _update_job(job_id, status="running", progress=0.05)
+        await _broadcast("job_update", {"id": job_id, "status": "running", "progress": 0.05, "current_step": 0, "total_steps": req.steps})
+
+        async def on_progress(step: int, total: int, node_label: str = "") -> None:
+            pct = round(min(0.98, step / max(1, total)), 3) if total > 0 else 0.08
+            _update_job(job_id, current_step=step, total_steps=total, progress=pct)
+            await _broadcast(
+                "job_update",
+                {
+                    "id": job_id,
+                    "status": "running",
+                    "progress": pct,
+                    "current_step": step,
+                    "total_steps": total,
+                    "current_node": node_label,
+                },
+            )
+
+        artifact_ids: list[int] = []
+        with db_session() as conn:
+            default_folder = conn.execute("SELECT id FROM watched_folders WHERE is_default = 1 LIMIT 1").fetchone()
+            default_folder_id = int(default_folder["id"]) if default_folder else None
+
+        if resolved_engine == "comfyui":
+            settings = get_settings()
+            comfy_url = settings.get("comfyui_url", "http://127.0.0.1:8188")
+            comfy_out_dir_str = settings.get("comfyui_output_dir", "").strip()
+            client = ComfyUIClient(comfy_url)
+            workflow = _resolve_workflow_graph(client, req, positive_prompt, negative_prompt, seed)
+            res = await client.execute_prompt(workflow, on_progress=on_progress)
+            _update_job(job_id, comfy_prompt_id=res.get("prompt_id"))
+
+            # Zero-copy indexing when ComfyUI's output directory is mounted locally!
+            comfy_folder_id: int | None = None
+            if comfy_out_dir_str:
+                comfy_root = Path(comfy_out_dir_str).resolve()
+                with db_session() as conn:
+                    wf = conn.execute("SELECT id FROM watched_folders WHERE path = ?", (str(comfy_root),)).fetchone()
+                    if wf:
+                        comfy_folder_id = int(wf["id"])
+
+            for img_ref in res.get("images", []):
+                fname = img_ref.get("filename", "")
+                sub = img_ref.get("subfolder", "")
+                indexed_path: Path | None = None
+                target_folder_id = default_folder_id
+
+                if comfy_out_dir_str and fname:
+                    candidate = Path(comfy_out_dir_str) / sub / fname if sub else Path(comfy_out_dir_str) / fname
+                    if candidate.exists():
+                        indexed_path = candidate
+                        target_folder_id = comfy_folder_id or default_folder_id
+
+                if indexed_path is None:
+                    ensure_dirs()
+                    dest = DEFAULT_OUTPUT_DIR / "comfyui" / (sub or "") / fname
+                    indexed_path = await client.download_output_image(img_ref, dest)
+
+                idx_res = index_single_file(
+                    indexed_path,
+                    folder_id=target_folder_id,
+                    source_engine="comfyui",
+                    override_meta={
+                        "model_arch": req.model_arch,
+                        "natural_prompt": req.natural_prompt,
+                    },
+                )
+                if idx_res:
+                    artifact_ids.append(int(idx_res["id"]))
+        else:
+            outputs = await run_sandbox_generation(
+                req,
+                positive_prompt,
+                negative_prompt,
+                seed,
+                on_progress=lambda s, t: on_progress(s, t, "Sandbox KSampler"),
+            )
+            for item in outputs:
+                idx_res = index_single_file(
+                    item["file_path"],
+                    folder_id=default_folder_id,
+                    source_engine="sandbox",
+                    override_meta={
+                        "model_name": item["model_name"],
+                        "model_arch": req.model_arch,
+                        "natural_prompt": req.natural_prompt,
+                    },
+                )
+                if idx_res:
+                    artifact_ids.append(int(idx_res["id"]))
+
+        finished_at = utc_now()
+        _update_job(
+            job_id,
+            status="completed",
+            progress=1.0,
+            current_step=req.steps,
+            total_steps=req.steps,
+            artifact_ids_json=json.dumps(artifact_ids),
+            finished_at=finished_at,
+        )
+        await _broadcast(
+            "job_completed",
+            {
+                "id": job_id,
+                "status": "completed",
+                "progress": 1.0,
+                "artifact_ids": artifact_ids,
+                "finished_at": finished_at,
+            },
+        )
+    except asyncio.CancelledError:
+        _update_job(job_id, status="cancelled", finished_at=utc_now())
+        await _broadcast("job_update", {"id": job_id, "status": "cancelled"})
+    except Exception as exc:
+        err = str(exc)
+        _update_job(job_id, status="failed", error_message=err, finished_at=utc_now())
+        await _broadcast("job_failed", {"id": job_id, "status": "failed", "error_message": err})
+    finally:
+        _active_tasks.pop(job_id, None)
+
+
+@router.post("")
+async def submit_generation(req: GenerateRequest) -> dict[str, Any]:
+    pos = req.raw_positive_override if req.raw_positive_override is not None else compose_prompt_string(
+        [t.model_dump() for t in req.positive_tags], req.natural_prompt
+    )
+    neg = req.raw_negative_override if req.raw_negative_override is not None else compose_prompt_string(
+        [t.model_dump() for t in req.negative_tags]
+    )
+    if not pos.strip():
+        raise HTTPException(status_code=400, detail="请至少添加一个正向 Prompt 标签或场景描述")
+
+    seed = req.seed if req.seed >= 0 else random.randint(1, 2**31 - 1)
+    settings = get_settings()
+    engine_pref = req.engine if req.engine != "auto" else settings.get("engine_mode", "auto")
+
+    resolved_engine = "sandbox"
+    if engine_pref == "comfyui":
+        client = ComfyUIClient(settings.get("comfyui_url", "http://127.0.0.1:8188"))
+        health = await client.check_health(timeout=2.0)
+        if not health["connected"]:
+            raise HTTPException(
+                status_code=503,
+                detail=f"ComfyUI 未连接 ({health.get('error', '无法访问')})。请先启动本地 ComfyUI，或切换到 Sandbox 演示引擎。",
+            )
+        resolved_engine = "comfyui"
+    elif engine_pref == "auto":
+        client = ComfyUIClient(settings.get("comfyui_url", "http://127.0.0.1:8188"))
+        health = await client.check_health(timeout=1.2)
+        resolved_engine = "comfyui" if health["connected"] else "sandbox"
+    else:
+        resolved_engine = "sandbox"
+
+    _bump_tag_usage([t.model_dump() for t in req.positive_tags] + [t.model_dump() for t in req.negative_tags])
+
+    job_id = uuid.uuid4().hex[:12]
+    now = utc_now()
+    params_snapshot = {
+        "seed": seed,
+        "steps": req.steps,
+        "cfg": req.cfg,
+        "width": req.width,
+        "height": req.height,
+        "sampler": req.sampler,
+        "scheduler": req.scheduler,
+        "denoise": req.denoise,
+        "batch_size": req.batch_size,
+        "checkpoint": req.checkpoint,
+        "unet_name": req.unet_name,
+        "clip_name": req.clip_name,
+        "vae_name": req.vae_name,
+        "loras": [l.model_dump() for l in req.loras if l.enabled],
+        "natural_prompt": req.natural_prompt,
+    }
+
+    with db_session() as conn:
+        conn.execute(
+            """
+            INSERT INTO generation_jobs
+            (id, engine, model_arch, status, progress, current_step, total_steps, prompt, negative_prompt, params_json, created_at)
+            VALUES (?, ?, ?, 'queued', 0.0, 0, ?, ?, ?, ?, ?)
+            """,
+            (
+                job_id,
+                resolved_engine,
+                req.model_arch,
+                req.steps,
+                pos,
+                neg,
+                json.dumps(params_snapshot, ensure_ascii=False),
+                now,
+            ),
+        )
+        row = conn.execute("SELECT * FROM generation_jobs WHERE id = ?", (job_id,)).fetchone()
+
+    task = asyncio.create_task(_run_job_task(job_id, req, resolved_engine, pos, neg, seed))
+    _active_tasks[job_id] = task
+    job_dict = _serialize_job(row)
+    await _broadcast("job_created", job_dict)
+    return job_dict
+
+
+@router.get("/jobs")
+def list_jobs(limit: int = 20) -> list[dict[str, Any]]:
+    limit = max(1, min(100, limit))
+    with db_session() as conn:
+        rows = conn.execute(
+            "SELECT * FROM generation_jobs ORDER BY created_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+        jobs = [_serialize_job(r) for r in rows]
+
+        # Attach lightweight artifact thumb references
+        all_aids: set[int] = set()
+        for j in jobs:
+            for aid in j["artifact_ids"]:
+                all_aids.add(int(aid))
+
+        art_map: dict[int, dict[str, Any]] = {}
+        if all_aids:
+            placeholders = ",".join("?" for _ in all_aids)
+            arows = conn.execute(
+                f"SELECT id, file_name, sha256, width, height, seed, model_name, is_favorite FROM artifacts WHERE id IN ({placeholders})",
+                list(all_aids),
+            ).fetchall()
+            for r in arows:
+                d = dict(r)
+                art_map[int(d["id"])] = {
+                    "id": d["id"],
+                    "file_name": d["file_name"],
+                    "width": d["width"],
+                    "height": d["height"],
+                    "seed": d["seed"],
+                    "model_name": d["model_name"],
+                    "is_favorite": bool(d["is_favorite"]),
+                    "thumb_url": f"/api/artifacts/{d['id']}/thumb?w=420&v={d['sha256'][:10]}",
+                    "image_url": f"/api/artifacts/{d['id']}/image?v={d['sha256'][:10]}",
+                }
+
+        for j in jobs:
+            j["artifacts"] = [art_map[aid] for aid in j["artifact_ids"] if aid in art_map]
+    return jobs
+
+
+@router.post("/jobs/{job_id}/cancel")
+async def cancel_job(job_id: str) -> dict[str, Any]:
+    task = _active_tasks.get(job_id)
+    if task and not task.done():
+        task.cancel()
+    try:
+        settings = get_settings()
+        client = ComfyUIClient(settings.get("comfyui_url", "http://127.0.0.1:8188"))
+        await client.interrupt()
+    except Exception:
+        pass
+    _update_job(job_id, status="cancelled", finished_at=utc_now())
+    return {"ok": True, "id": job_id}
+
+
+@router.get("/events")
+async def stream_events() -> StreamingResponse:
+    """Server-Sent Events stream for real-time job progress without frontend polling overhead."""
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
+    _sse_subscribers.add(queue)
+
+    async def event_gen():
+        try:
+            yield "event: connected\ndata: {}\n\n"
+            while True:
+                try:
+                    msg = await asyncio.wait_for(queue.get(), timeout=20.0)
+                    yield f"event: {msg['event']}\ndata: {json.dumps(msg['data'], ensure_ascii=False)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            _sse_subscribers.discard(queue)
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

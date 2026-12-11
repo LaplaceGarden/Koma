@@ -1,0 +1,235 @@
+import {
+  Broom,
+  Cpu,
+  GearSix,
+  HardDrives,
+  Images,
+  MoonStars,
+  Sparkle,
+  Sun,
+  Tag,
+} from '@phosphor-icons/react'
+import { formatBytes } from '../api/client'
+import type { ActiveTab, SystemStatus } from '../types'
+
+interface TopBarProps {
+  activeTab: ActiveTab
+  onSelectTab: (tab: ActiveTab) => void
+  isDark: boolean
+  themeLabel: string
+  onToggleTheme: () => void
+  status: SystemStatus | null
+  freeingVram: boolean
+  onFreeVram: () => void
+}
+
+const NAV_ITEMS: Array<{ id: ActiveTab; label: string; icon: typeof Sparkle }> = [
+  { id: 'studio', label: '生图工作台', icon: Sparkle },
+  { id: 'tags', label: 'Prompt 标签库', icon: Tag },
+  { id: 'artifacts', label: '产物管理', icon: Images },
+  { id: 'system', label: '引擎与存储', icon: HardDrives },
+  { id: 'settings', label: '用户设置', icon: GearSix },
+]
+
+export function TopBar({
+  activeTab,
+  onSelectTab,
+  isDark,
+  themeLabel,
+  onToggleTheme,
+  status,
+  freeingVram,
+  onFreeVram,
+}: TopBarProps) {
+  const gpu = status?.telemetry.gpus?.[0]
+  const ram = status?.telemetry.ram
+  const comfyConnected = Boolean(status?.comfyui.connected)
+  const activeEngine = status?.active_engine ?? 'sandbox'
+  const runningJobs = status?.counts.running_jobs ?? 0
+
+  return (
+    <header
+      className="h-14 shrink-0 border-b flex items-center justify-between px-4 gap-3 select-none"
+      style={{
+        backgroundColor: 'var(--bg-sidebar)',
+        borderColor: 'var(--border)',
+      }}
+    >
+      {/* Left: Brand mark + Primary Navigation */}
+      <div className="flex items-center gap-5 min-w-0">
+        <button
+          type="button"
+          onClick={() => onSelectTab('studio')}
+          className="flex items-center gap-2.5 shrink-0 group focus:outline-none"
+          title="Koma 本地生图工作台"
+        >
+          <span
+            className="w-7 h-7 rounded-md flex items-center justify-center font-mono text-xs font-bold tracking-tight"
+            style={{
+              backgroundColor: 'var(--tok-pink)',
+              color: '#ffffff',
+            }}
+          >
+            KM
+          </span>
+          <div className="flex flex-col items-start leading-tight">
+            <span className="text-sm font-bold tracking-tight" style={{ color: 'var(--text-primary)' }}>
+              Koma
+            </span>
+            <span className="text-[10px] font-mono" style={{ color: 'var(--text-muted)' }}>
+              Local AI Studio
+            </span>
+          </div>
+        </button>
+
+        <nav className="flex items-center gap-1" aria-label="主导航">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon
+            const isActive = activeTab === item.id
+            const badge =
+              item.id === 'tags'
+                ? status?.counts.tags
+                : item.id === 'artifacts'
+                  ? status?.counts.artifacts
+                  : item.id === 'studio' && runningJobs > 0
+                    ? runningJobs
+                    : undefined
+
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => onSelectTab(item.id)}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[13px] font-medium whitespace-nowrap transition-colors"
+                style={{
+                  backgroundColor: isActive ? 'var(--bg-surface)' : 'transparent',
+                  color: isActive ? 'var(--text-primary)' : 'var(--text-secondary)',
+                  border: isActive ? '1px solid var(--border)' : '1px solid transparent',
+                }}
+              >
+                <Icon
+                  size={16}
+                  weight={isActive ? 'duotone' : 'regular'}
+                  style={{ color: isActive ? 'var(--tok-green)' : 'var(--text-muted)' }}
+                />
+                <span>{item.label}</span>
+                {badge !== undefined && badge > 0 && (
+                  <span
+                    className="ml-0.5 px-1.5 py-0.2 rounded font-mono text-[11px]"
+                    style={{
+                      backgroundColor:
+                        item.id === 'studio' && runningJobs > 0
+                          ? 'color-mix(in srgb, var(--tok-orange) 22%, transparent)'
+                          : 'var(--bg-input)',
+                      color:
+                        item.id === 'studio' && runningJobs > 0
+                          ? 'var(--tok-orange)'
+                          : 'var(--text-muted)',
+                    }}
+                  >
+                    {badge}
+                  </span>
+                )}
+              </button>
+            )
+          })}
+        </nav>
+      </div>
+
+      {/* Right: Engine Pill, VRAM/RAM Telemetry, Free VRAM, Theme Switch */}
+      <div className="flex items-center gap-2 shrink-0">
+        {/* Engine Status */}
+        <button
+          type="button"
+          onClick={() => onSelectTab('system')}
+          className="hidden lg:flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs border transition-colors"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border)',
+            color: 'var(--text-secondary)',
+          }}
+          title={
+            comfyConnected
+              ? `已连接 ComfyUI (${status?.comfyui.url})`
+              : 'ComfyUI 未运行，当前使用轻量 Sandbox 演示引擎（零显存占用）'
+          }
+        >
+          <span
+            className="w-2 h-2 rounded-full shrink-0"
+            style={{
+              backgroundColor:
+                activeEngine === 'comfyui' ? 'var(--tok-green)' : 'var(--tok-yellow)',
+            }}
+          />
+          <span className="font-mono">
+            {activeEngine === 'comfyui' ? 'ComfyUI' : 'Sandbox'}
+          </span>
+        </button>
+
+        {/* VRAM / RAM Telemetry */}
+        <div
+          className="hidden xl:flex items-center gap-2.5 px-2.5 py-1 rounded-md text-xs font-mono border"
+          style={{
+            backgroundColor: 'var(--bg-input)',
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--text-muted)',
+          }}
+          title={`工作台后端自身占用内存: ${formatBytes(status?.telemetry.server_rss_bytes ?? 0)}`}
+        >
+          <Cpu size={14} style={{ color: 'var(--tok-cyan)' }} />
+          {gpu ? (
+            <span>
+              VRAM{' '}
+              <strong style={{ color: gpu.vram_percent > 85 ? 'var(--tok-red)' : 'var(--text-primary)' }}>
+                {formatBytes(gpu.vram_used_bytes)}
+              </strong>
+              /{formatBytes(gpu.vram_total_bytes)}
+            </span>
+          ) : (
+            <span>
+              RAM{' '}
+              <strong style={{ color: 'var(--text-primary)' }}>
+                {ram ? `${ram.percent}%` : '--'}
+              </strong>
+              {status?.telemetry.server_rss_bytes ? (
+                <span className="ml-1.5 opacity-80">
+                  (工作台 {formatBytes(status.telemetry.server_rss_bytes)})
+                </span>
+              ) : null}
+            </span>
+          )}
+        </div>
+
+        {/* One-Click Free VRAM when ComfyUI is connected */}
+        {comfyConnected && (
+          <button
+            type="button"
+            onClick={onFreeVram}
+            disabled={freeingVram}
+            className="btn-secondary flex items-center gap-1.5 px-2.5 py-1 text-xs whitespace-nowrap"
+            title="通知 ComfyUI 立即卸载显存中的模型缓存，释放显存与内存"
+          >
+            <Broom size={14} style={{ color: 'var(--tok-orange)' }} />
+            <span>{freeingVram ? '释放中...' : '释放显存'}</span>
+          </button>
+        )}
+
+        {/* Quick Dark <-> Light Theme Switcher */}
+        <button
+          type="button"
+          onClick={onToggleTheme}
+          className="btn-secondary flex items-center gap-1.5 px-2.5 py-1 text-xs whitespace-nowrap"
+          title={`一键深浅切换（当前：${themeLabel}；更多配色请前往「用户设置」）`}
+          aria-label="切换深浅色主题"
+        >
+          {isDark ? (
+            <MoonStars size={15} weight="duotone" style={{ color: 'var(--tok-yellow)' }} />
+          ) : (
+            <Sun size={15} weight="duotone" style={{ color: 'var(--tok-orange)' }} />
+          )}
+          <span className="font-mono text-[12px]">{themeLabel}</span>
+        </button>
+      </div>
+    </header>
+  )
+}

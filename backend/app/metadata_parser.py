@@ -1,0 +1,500 @@
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, PngImagePlugin
+
+# Regex to parse A1111/Forge parameter line: e.g. "Steps: 28, Sampler: Euler a, CFG scale: 6, Seed: 12345, Size: 832x1216, Model: xxx"
+_A1111_KV_RE = re.compile(r'([A-Za-z0-9_ \-/]+?):\s*("[^"]*"|[^,]+)(?:,\s*|$)')
+_WEIGHT_TAG_RE = re.compile(r"^\((.+?):([0-9]+(?:\.[0-9]+)?)\)$")
+
+
+def parse_weighted_prompt_tags(raw_prompt: str) -> list[dict[str, Any]]:
+    """Split a Booru comma-separated prompt string into structured tags with weights."""
+    if not raw_prompt or not raw_prompt.strip():
+        return []
+    # Respect parentheses while splitting by comma/newline
+    tokens: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in raw_prompt.replace("\r\n", "\n").replace("\n", ","):
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            part = "".join(buf).strip()
+            if part:
+                tokens.append(part)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        tokens.append(tail)
+
+    results: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in tokens:
+        weight = 1.0
+        text = raw.strip()
+        # Handle ((tag)) or (tag:1.2)
+        m = _WEIGHT_TAG_RE.match(text)
+        if m:
+            text = m.group(1).strip()
+            try:
+                weight = round(float(m.group(2)), 2)
+            except ValueError:
+                weight = 1.0
+        elif text.startswith("(") and text.endswith(")") and len(text) > 2:
+            inner = text[1:-1].strip()
+            if inner:
+                text = inner
+                weight = 1.1
+        text = re.sub(r"\s+", " ", text).strip()
+        if not text:
+            continue
+        key = text.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        results.append({"text": text, "weight": max(0.1, min(3.0, weight))})
+    return results
+
+
+def compose_prompt_string(
+    tags: list[dict[str, Any]],
+    natural_prompt: str = "",
+) -> str:
+    """Format tag chips + optional natural language prompt into a clean prompt string."""
+    parts: list[str] = []
+    for item in tags:
+        if item.get("muted"):
+            continue
+        text = str(item.get("text", "")).strip()
+        if not text:
+            continue
+        weight = float(item.get("weight", 1.0))
+        if abs(weight - 1.0) >= 0.01:
+            parts.append(f"({text}:{weight:.2f})".rstrip("0").replace(".0)", ")"))
+        else:
+            parts.append(text)
+    tag_str = ", ".join(parts)
+    nat = natural_prompt.strip()
+    if tag_str and nat:
+        return f"{tag_str}, {nat}"
+    return tag_str or nat
+
+
+def _extract_comfyui_graph(prompt_graph: dict[str, Any]) -> dict[str, Any]:
+    """Extract generation parameters from a ComfyUI API prompt JSON graph."""
+    out: dict[str, Any] = {
+        "metadata_format": "comfyui",
+        "model_name": "",
+        "model_arch": "",
+        "prompt": "",
+        "negative_prompt": "",
+        "natural_prompt": "",
+        "seed": "",
+        "steps": None,
+        "cfg": None,
+        "sampler": "",
+        "scheduler": "",
+        "denoise": None,
+        "loras": [],
+    }
+    if not isinstance(prompt_graph, dict):
+        return out
+
+    def resolve_text(node_ref: Any, visited: set[str] | None = None) -> str:
+        if isinstance(node_ref, str):
+            return node_ref
+        if not isinstance(node_ref, list) or not node_ref:
+            return ""
+        nid = str(node_ref[0])
+        if visited is None:
+            visited = set()
+        if nid in visited:
+            return ""
+        visited.add(nid)
+        node = prompt_graph.get(nid)
+        if not isinstance(node, dict):
+            return ""
+        inputs = node.get("inputs", {})
+        for key in ("text", "text_g", "text_l", "prompt", "string", "value"):
+            val = inputs.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+            if isinstance(val, list):
+                resolved = resolve_text(val, visited)
+                if resolved:
+                    return resolved
+        for key in ("conditioning", "clip"):
+            val = inputs.get(key)
+            if isinstance(val, list):
+                resolved = resolve_text(val, visited)
+                if resolved:
+                    return resolved
+        return ""
+
+    ksampler_node: dict[str, Any] | None = None
+    clip_texts: list[str] = []
+    has_unet_loader = False
+
+    for _nid, node in prompt_graph.items():
+        if not isinstance(node, dict):
+            continue
+        cls = str(node.get("class_type", ""))
+        inputs = node.get("inputs", {}) or {}
+
+        if cls in ("CheckpointLoaderSimple", "CheckpointLoader"):
+            ckpt = str(inputs.get("ckpt_name", ""))
+            if ckpt and not out["model_name"]:
+                out["model_name"] = ckpt
+                low = ckpt.lower()
+                if "anima" in low:
+                    out["model_arch"] = "anima"
+                elif "illustrious" in low or "ilxl" in low or "noob" in low or "sdxl" in low:
+                    out["model_arch"] = "illustrious"
+        elif cls in ("UNETLoader", "DiffusionModelLoader"):
+            unet = str(inputs.get("unet_name", ""))
+            has_unet_loader = True
+            if unet:
+                out["model_name"] = unet
+                out["model_arch"] = "anima" if "anima" in unet.lower() else (out["model_arch"] or "anima")
+        elif cls in ("LoraLoader", "LoraLoaderModelOnly"):
+            lora_name = str(inputs.get("lora_name", ""))
+            if lora_name:
+                out["loras"].append({
+                    "name": lora_name,
+                    "strength_model": inputs.get("strength_model", 1.0),
+                    "strength_clip": inputs.get("strength_clip", inputs.get("strength_model", 1.0)),
+                })
+        elif "KSampler" in cls or cls == "SamplerCustom":
+            ksampler_node = node
+        elif cls == "CLIPTextEncode":
+            txt = inputs.get("text")
+            if isinstance(txt, str) and txt.strip():
+                clip_texts.append(txt.strip())
+
+    if ksampler_node:
+        inputs = ksampler_node.get("inputs", {}) or {}
+        if "seed" in inputs:
+            out["seed"] = str(inputs["seed"])
+        elif "noise_seed" in inputs:
+            out["seed"] = str(inputs["noise_seed"])
+        if isinstance(inputs.get("steps"), (int, float)):
+            out["steps"] = int(inputs["steps"])
+        if isinstance(inputs.get("cfg"), (int, float)):
+            out["cfg"] = float(inputs["cfg"])
+        if isinstance(inputs.get("sampler_name"), str):
+            out["sampler"] = inputs["sampler_name"]
+        if isinstance(inputs.get("scheduler"), str):
+            out["scheduler"] = inputs["scheduler"]
+        if isinstance(inputs.get("denoise"), (int, float)):
+            out["denoise"] = float(inputs["denoise"])
+
+        pos = resolve_text(inputs.get("positive"))
+        neg = resolve_text(inputs.get("negative"))
+        if pos:
+            out["prompt"] = pos
+        if neg:
+            out["negative_prompt"] = neg
+
+    if not out["prompt"] and clip_texts:
+        out["prompt"] = clip_texts[0]
+        if len(clip_texts) > 1 and not out["negative_prompt"]:
+            out["negative_prompt"] = clip_texts[1]
+
+    if not out["model_arch"]:
+        if has_unet_loader:
+            out["model_arch"] = "anima"
+        elif out["model_name"]:
+            out["model_arch"] = "illustrious"
+
+    # Extract optional Koma metadata block if present (keeps legacy _atelier compatibility)
+    koma_meta = prompt_graph.get("_koma") or prompt_graph.get("_atelier")
+    if isinstance(koma_meta, dict):
+        if koma_meta.get("model_arch"):
+            out["model_arch"] = str(koma_meta["model_arch"])
+        if koma_meta.get("natural_prompt"):
+            out["natural_prompt"] = str(koma_meta["natural_prompt"])
+
+    return out
+
+
+def _extract_a1111_parameters(param_str: str) -> dict[str, Any]:
+    """Parse A1111 / Forge / WebUI PNG 'parameters' text chunk."""
+    out: dict[str, Any] = {
+        "metadata_format": "a1111",
+        "model_name": "",
+        "model_arch": "",
+        "prompt": "",
+        "negative_prompt": "",
+        "natural_prompt": "",
+        "seed": "",
+        "steps": None,
+        "cfg": None,
+        "sampler": "",
+        "scheduler": "",
+        "denoise": None,
+        "loras": [],
+    }
+    text = param_str.strip()
+    if not text:
+        return out
+
+    lines = text.splitlines()
+    # Last line starting with Steps: is usually the parameter block
+    param_line_idx = -1
+    for i in range(len(lines) - 1, -1, -1):
+        if "Steps:" in lines[i]:
+            param_line_idx = i
+            break
+
+    body_lines = lines[:param_line_idx] if param_line_idx >= 0 else lines
+    param_line = lines[param_line_idx] if param_line_idx >= 0 else ""
+
+    body = "\n".join(body_lines)
+    if "Negative prompt:" in body:
+        pos_part, neg_part = body.split("Negative prompt:", 1)
+        out["prompt"] = pos_part.strip()
+        out["negative_prompt"] = neg_part.strip()
+    else:
+        out["prompt"] = body.strip()
+
+    # Extract inline <lora:name:weight> tags
+    for m in re.finditer(r"<lora:([^:>]+):([0-9.+-]+)>", out["prompt"]):
+        try:
+            w = float(m.group(2))
+        except ValueError:
+            w = 1.0
+        out["loras"].append({"name": m.group(1), "strength_model": w, "strength_clip": w})
+
+    if param_line:
+        for m in _A1111_KV_RE.finditer(param_line):
+            k = m.group(1).strip().lower()
+            v = m.group(2).strip().strip('"')
+            if k == "steps":
+                try:
+                    out["steps"] = int(v)
+                except ValueError:
+                    pass
+            elif k in ("cfg scale", "cfg"):
+                try:
+                    out["cfg"] = float(v)
+                except ValueError:
+                    pass
+            elif k == "seed":
+                out["seed"] = v
+            elif k == "sampler":
+                out["sampler"] = v
+            elif k in ("schedule type", "scheduler"):
+                out["scheduler"] = v
+            elif k in ("denoising strength", "denoise"):
+                try:
+                    out["denoise"] = float(v)
+                except ValueError:
+                    pass
+            elif k == "model":
+                out["model_name"] = v
+                low = v.lower()
+                if "anima" in low:
+                    out["model_arch"] = "anima"
+                elif "illustrious" in low or "sdxl" in low or "noob" in low:
+                    out["model_arch"] = "illustrious"
+
+    return out
+
+
+def extract_image_metadata(file_path: Path) -> dict[str, Any]:
+    """Read dimensions and embedded AI generation metadata from PNG/WebP/JPEG without loading full pixel buffer."""
+    result: dict[str, Any] = {
+        "width": 0,
+        "height": 0,
+        "model_name": "",
+        "model_arch": "",
+        "prompt": "",
+        "negative_prompt": "",
+        "natural_prompt": "",
+        "seed": "",
+        "steps": None,
+        "cfg": None,
+        "sampler": "",
+        "scheduler": "",
+        "denoise": None,
+        "loras": [],
+        "metadata_format": "",
+        "raw_metadata": "",
+    }
+    try:
+        with Image.open(file_path) as img:
+            result["width"], result["height"] = img.size
+            info = img.info or {}
+
+            # 1. ComfyUI PNG metadata ('prompt' and/or 'workflow')
+            if "prompt" in info:
+                raw_prompt_str = str(info["prompt"])
+                try:
+                    prompt_obj = json.loads(raw_prompt_str)
+                    parsed = _extract_comfyui_graph(prompt_obj)
+                    result.update(parsed)
+                    raw_bundle: dict[str, Any] = {"prompt": prompt_obj}
+                    if "workflow" in info:
+                        try:
+                            raw_bundle["workflow"] = json.loads(str(info["workflow"]))
+                        except Exception:
+                            raw_bundle["workflow"] = str(info["workflow"])
+                    result["raw_metadata"] = json.dumps(raw_bundle, ensure_ascii=False)
+                    return result
+                except Exception:
+                    pass
+
+            # 2. A1111 / Forge PNG 'parameters'
+            if "parameters" in info:
+                param_str = str(info["parameters"])
+                parsed = _extract_a1111_parameters(param_str)
+                result.update(parsed)
+                result["raw_metadata"] = param_str
+                return result
+
+            # 3. NovelAI PNG metadata ('Software': 'NovelAI', 'Comment': JSON)
+            if "Comment" in info and "Description" in info:
+                try:
+                    comment_obj = json.loads(str(info["Comment"]))
+                    result["metadata_format"] = "novelai"
+                    result["prompt"] = str(info.get("Description", "")).strip()
+                    result["negative_prompt"] = str(comment_obj.get("uc", "")).strip()
+                    if "steps" in comment_obj:
+                        result["steps"] = int(comment_obj["steps"])
+                    if "scale" in comment_obj:
+                        result["cfg"] = float(comment_obj["scale"])
+                    if "seed" in comment_obj:
+                        result["seed"] = str(comment_obj["seed"])
+                    if "sampler" in comment_obj:
+                        result["sampler"] = str(comment_obj["sampler"])
+                    result["model_name"] = str(info.get("Source", "NovelAI"))
+                    result["raw_metadata"] = json.dumps(comment_obj, ensure_ascii=False)
+                    return result
+                except Exception:
+                    pass
+
+            # 4. Koma WebP / EXIF UserComment fallback (stored after PNG->WebP conversion!)
+            exif = img.getexif()
+            if exif:
+                # 0x9286 UserComment or 0x010E ImageDescription
+                desc = exif.get(0x010E)
+                if isinstance(desc, bytes):
+                    desc = desc.decode("utf-8", errors="ignore")
+                if isinstance(desc, str) and desc.strip():
+                    try:
+                        payload = json.loads(desc)
+                        if isinstance(payload, dict) and (payload.get("_koma_webp") or payload.get("_atelier_webp")):
+                            for key in (
+                                "model_name",
+                                "model_arch",
+                                "prompt",
+                                "negative_prompt",
+                                "natural_prompt",
+                                "seed",
+                                "steps",
+                                "cfg",
+                                "sampler",
+                                "scheduler",
+                                "denoise",
+                                "loras",
+                                "metadata_format",
+                            ):
+                                if key in payload:
+                                    result[key] = payload[key]
+                            result["raw_metadata"] = desc
+                            return result
+                    except Exception:
+                        parsed = _extract_a1111_parameters(desc)
+                        if parsed["prompt"]:
+                            result.update(parsed)
+                            result["raw_metadata"] = desc
+                            return result
+    except Exception:
+        pass
+    return result
+
+
+def build_png_metadata(
+    prompt: str,
+    negative_prompt: str,
+    model_name: str,
+    model_arch: str,
+    seed: int,
+    steps: int,
+    cfg: float,
+    sampler: str,
+    scheduler: str,
+    width: int,
+    height: int,
+    denoise: float = 1.0,
+    loras: list[dict[str, Any]] | None = None,
+    natural_prompt: str = "",
+) -> PngImagePlugin.PngInfo:
+    """Create a PngInfo containing both ComfyUI-compatible JSON and A1111 parameters text."""
+    pnginfo = PngImagePlugin.PngInfo()
+
+    graph: dict[str, Any] = {
+        "1": {
+            "class_type": "UNETLoader" if model_arch.startswith("anima") else "CheckpointLoaderSimple",
+            "inputs": (
+                {"unet_name": model_name, "weight_dtype": "default"}
+                if model_arch.startswith("anima")
+                else {"ckpt_name": model_name}
+            ),
+        },
+        "2": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["1", 1]}},
+        "3": {"class_type": "CLIPTextEncode", "inputs": {"text": negative_prompt, "clip": ["1", 1]}},
+        "4": {"class_type": "EmptyLatentImage", "inputs": {"width": width, "height": height, "batch_size": 1}},
+        "5": {
+            "class_type": "KSampler",
+            "inputs": {
+                "seed": seed,
+                "steps": steps,
+                "cfg": cfg,
+                "sampler_name": sampler,
+                "scheduler": scheduler,
+                "denoise": denoise,
+                "model": ["1", 0],
+                "positive": ["2", 0],
+                "negative": ["3", 0],
+                "latent_image": ["4", 0],
+            },
+        },
+        "_koma": {
+            "model_arch": model_arch,
+            "natural_prompt": natural_prompt,
+            "loras": loras or [],
+        },
+    }
+    if loras:
+        for idx, lora in enumerate(loras, start=10):
+            graph[str(idx)] = {
+                "class_type": "LoraLoader",
+                "inputs": {
+                    "lora_name": lora.get("name", ""),
+                    "strength_model": lora.get("strength_model", 0.8),
+                    "strength_clip": lora.get("strength_clip", 0.8),
+                },
+            }
+
+    pnginfo.add_text("prompt", json.dumps(graph, ensure_ascii=False))
+    a1111_text = (
+        f"{prompt}\n"
+        f"Negative prompt: {negative_prompt}\n"
+        f"Steps: {steps}, Sampler: {sampler}, Schedule type: {scheduler}, "
+        f"CFG scale: {cfg}, Seed: {seed}, Size: {width}x{height}, "
+        f"Model: {model_name}, Denoising strength: {denoise}"
+    )
+    pnginfo.add_text("parameters", a1111_text)
+    return pnginfo

@@ -1,0 +1,137 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { api } from '../api/client'
+import { getMonoStack, getSansStack, getThemeMeta } from '../styles/themes'
+import type { FontMonoId, FontSansId, ThemeId, UserPreferences } from '../types'
+
+const STORAGE_KEY = 'koma-ui-prefs'
+
+export const DEFAULT_PREFS: UserPreferences = {
+  theme: 'monokai',
+  darkTheme: 'monokai',
+  lightTheme: 'latte',
+  fontSans: 'koma',
+  fontMono: 'jetbrains',
+  fontSize: 14,
+  monoScale: 100,
+}
+
+function loadLocalPrefs(): UserPreferences {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      return {
+        ...DEFAULT_PREFS,
+        ...parsed,
+        fontSize: Math.max(12, Math.min(18, Number(parsed.fontSize) || 14)),
+        monoScale: Math.max(85, Math.min(125, Number(parsed.monoScale) || 100)),
+      }
+    }
+    const legacy = localStorage.getItem('koma-theme')
+    if (legacy === 'latte' || legacy === 'monokai') {
+      return { ...DEFAULT_PREFS, theme: legacy }
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_PREFS
+}
+
+function applyPrefsToDocument(prefs: UserPreferences) {
+  const root = document.documentElement
+  root.setAttribute('data-theme', prefs.theme)
+  root.style.setProperty('--font-sans', getSansStack(prefs.fontSans))
+  root.style.setProperty('--font-mono', getMonoStack(prefs.fontMono))
+  root.style.setProperty('--ui-font-size', `${prefs.fontSize}px`)
+  root.style.setProperty('--mono-scale', String(prefs.monoScale / 100))
+}
+
+export function usePreferences() {
+  const [prefs, setPrefs] = useState<UserPreferences>(loadLocalPrefs)
+  const syncTimerRef = useRef<number | null>(null)
+  const hydratedRef = useRef(false)
+
+  // Apply to DOM & localStorage whenever prefs change
+  useEffect(() => {
+    applyPrefsToDocument(prefs)
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs))
+    } catch {
+      // ignore
+    }
+    if (!hydratedRef.current) return
+    if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current)
+    syncTimerRef.current = window.setTimeout(() => {
+      api
+        .updateSettings({
+          ui_theme: prefs.theme,
+          ui_dark_theme: prefs.darkTheme,
+          ui_light_theme: prefs.lightTheme,
+          ui_font_sans: prefs.fontSans,
+          ui_font_mono: prefs.fontMono,
+          ui_font_size: String(prefs.fontSize),
+          ui_mono_scale: String(prefs.monoScale),
+        })
+        .catch(() => {})
+    }, 350)
+  }, [prefs])
+
+  // On initial mount, hydrate from SQLite settings if no local override existed
+  useEffect(() => {
+    const hasLocal = Boolean(localStorage.getItem(STORAGE_KEY))
+    api
+      .getSettings()
+      .then((s) => {
+        if (!hasLocal && s.ui_theme) {
+          setPrefs({
+            theme: (s.ui_theme as ThemeId) || DEFAULT_PREFS.theme,
+            darkTheme: (s.ui_dark_theme as ThemeId) || DEFAULT_PREFS.darkTheme,
+            lightTheme: (s.ui_light_theme as ThemeId) || DEFAULT_PREFS.lightTheme,
+            fontSans: (s.ui_font_sans as FontSansId) || DEFAULT_PREFS.fontSans,
+            fontMono: (s.ui_font_mono as FontMonoId) || DEFAULT_PREFS.fontMono,
+            fontSize: Math.max(12, Math.min(18, Number(s.ui_font_size) || 14)),
+            monoScale: Math.max(85, Math.min(125, Number(s.ui_mono_scale) || 100)),
+          })
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        hydratedRef.current = true
+      })
+  }, [])
+
+  const updatePrefs = useCallback((patch: Partial<UserPreferences>) => {
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch }
+      if (patch.theme) {
+        const meta = getThemeMeta(patch.theme)
+        if (meta.mode === 'dark') next.darkTheme = patch.theme
+        else next.lightTheme = patch.theme
+      }
+      return next
+    })
+  }, [])
+
+  const toggleDarkLight = useCallback(() => {
+    setPrefs((prev) => {
+      const curMeta = getThemeMeta(prev.theme)
+      const nextTheme = curMeta.mode === 'dark' ? prev.lightTheme : prev.darkTheme
+      return { ...prev, theme: nextTheme }
+    })
+  }, [])
+
+  const resetPrefs = useCallback(() => {
+    setPrefs(DEFAULT_PREFS)
+  }, [])
+
+  const themeMeta = getThemeMeta(prefs.theme)
+
+  return {
+    prefs,
+    updatePrefs,
+    toggleDarkLight,
+    resetPrefs,
+    themeMeta,
+    isDark: themeMeta.mode === 'dark',
+  }
+}
