@@ -14,7 +14,7 @@ from fastapi.responses import StreamingResponse
 from ..comfy_client import ComfyUIClient, apply_workflow_bindings, inspect_comfy_workflow
 from ..config import DEFAULT_OUTPUT_DIR, ensure_dirs
 from ..db import db_session, get_settings, utc_now
-from ..metadata_parser import compose_prompt_string
+from ..metadata_parser import compose_prompt_string, parse_weighted_prompt_tags
 from ..sandbox_engine import run_sandbox_generation
 from ..schemas import GenerateRequest
 from ..storage_service import index_single_file
@@ -24,6 +24,15 @@ router = APIRouter(prefix="/api/generate", tags=["generate"])
 # Lightweight pub-sub broker for live job progress SSE
 _sse_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
 _active_tasks: dict[str, asyncio.Task[Any]] = {}
+_comfy_exec_lock: asyncio.Lock | None = None
+_running_comfy_job_id: str | None = None
+
+
+def _get_comfy_lock() -> asyncio.Lock:
+    global _comfy_exec_lock
+    if _comfy_exec_lock is None:
+        _comfy_exec_lock = asyncio.Lock()
+    return _comfy_exec_lock
 
 
 async def _broadcast(event_type: str, payload: dict[str, Any]) -> None:
@@ -68,13 +77,29 @@ def _serialize_job(row: Any) -> dict[str, Any]:
     }
 
 
-def _bump_tag_usage(tags: list[dict[str, Any]]) -> None:
-    names = [str(t.get("text", "")).strip().lower() for t in tags if not t.get("muted") and str(t.get("text", "")).strip()]
-    if not names:
+def _bump_tag_usage(
+    pos_tags: list[dict[str, Any]],
+    neg_tags: list[dict[str, Any]],
+    raw_pos: str | None = None,
+    raw_neg: str | None = None,
+) -> None:
+    pos_items = parse_weighted_prompt_tags(raw_pos) if raw_pos is not None else pos_tags
+    neg_items = parse_weighted_prompt_tags(raw_neg) if raw_neg is not None else neg_tags
+    pairs: list[tuple[str, str]] = []
+    for t in pos_items:
+        if not t.get("muted") and str(t.get("text", "")).strip():
+            pairs.append((str(t["text"]).strip().lower(), "positive"))
+    for t in neg_items:
+        if not t.get("muted") and str(t.get("text", "")).strip():
+            pairs.append((str(t["text"]).strip().lower(), "negative"))
+    if not pairs:
         return
     with db_session() as conn:
-        for name in names:
-            conn.execute("UPDATE prompt_tags SET use_count = use_count + 1 WHERE LOWER(text) = ?", (name,))
+        for name, polarity in pairs:
+            conn.execute(
+                "UPDATE prompt_tags SET use_count = use_count + 1 WHERE LOWER(text) = ? AND polarity = ?",
+                (name, polarity),
+            )
 
 
 @router.get("/resources")
@@ -191,7 +216,15 @@ async def _run_job_task(
     negative_prompt: str,
     seed: int,
 ) -> None:
+    global _running_comfy_job_id
+    lock = _get_comfy_lock() if resolved_engine == "comfyui" else None
+    acquired = False
     try:
+        if lock is not None:
+            await lock.acquire()
+            acquired = True
+            _running_comfy_job_id = job_id
+
         _update_job(job_id, status="running", progress=0.05)
         await _broadcast("job_update", {"id": job_id, "status": "running", "progress": 0.05, "current_step": 0, "total_steps": req.steps})
 
@@ -316,6 +349,10 @@ async def _run_job_task(
         _update_job(job_id, status="failed", error_message=err, finished_at=utc_now())
         await _broadcast("job_failed", {"id": job_id, "status": "failed", "error_message": err})
     finally:
+        if _running_comfy_job_id == job_id:
+            _running_comfy_job_id = None
+        if acquired and lock is not None and lock.locked():
+            lock.release()
         _active_tasks.pop(job_id, None)
 
 
@@ -387,7 +424,12 @@ async def submit_generation(req: GenerateRequest) -> dict[str, Any]:
     else:
         resolved_engine = "sandbox"
 
-    _bump_tag_usage([t.model_dump() for t in req.positive_tags] + [t.model_dump() for t in req.negative_tags])
+    _bump_tag_usage(
+        [t.model_dump() for t in req.positive_tags],
+        [t.model_dump() for t in req.negative_tags],
+        raw_pos=req.raw_positive_override,
+        raw_neg=req.raw_negative_override,
+    )
 
     job_id = uuid.uuid4().hex[:12]
     now = utc_now()
@@ -490,7 +532,7 @@ async def cancel_job(job_id: str) -> dict[str, Any]:
     task = _active_tasks.get(job_id)
     if task and not task.done():
         task.cancel()
-    if job_engine == "comfyui":
+    if job_engine == "comfyui" and _running_comfy_job_id == job_id:
         try:
             settings = get_settings()
             client = ComfyUIClient(settings.get("comfyui_url", "http://127.0.0.1:8188"))

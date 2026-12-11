@@ -94,6 +94,8 @@ def main() -> None:
     # Sync CLI --host / --port to env BEFORE importing app.main so CORS & local origin guard match!
     os.environ["KOMA_HOST"] = str(args.host)
     os.environ["KOMA_PORT"] = str(args.port)
+    if args.reload:
+        os.environ["KOMA_DEV"] = "1"
 
     browse_host = "127.0.0.1" if args.host in ("", "0.0.0.0", "::") else args.host
     url = f"http://{browse_host}:{args.port}"

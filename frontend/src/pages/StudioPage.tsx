@@ -214,6 +214,9 @@ export function StudioPage({
       const [resData, jobList] = await Promise.all([api.getGenResources(), api.getJobs(16)])
       setResources(resData)
       setJobs(jobList)
+      if (resData.engine_mode) {
+        setEngineMode(resData.engine_mode)
+      }
       if (resData.resources.checkpoints.length) {
         setCheckpoint((prev) =>
           resData.resources.checkpoints.includes(prev) ? prev : resData.resources.checkpoints[0],
@@ -299,6 +302,16 @@ export function StudioPage({
       }
     }
 
+    let hasConnectedOnce = false
+    const onConnected = () => {
+      if (hasConnectedOnce) {
+        api.getJobs(16).then(setJobs).catch(() => {})
+        onRefreshSystemRef.current()
+      }
+      hasConnectedOnce = true
+    }
+
+    es.addEventListener('connected', onConnected)
     es.addEventListener('job_created', onCreated)
     es.addEventListener('job_update', onUpdate)
     es.addEventListener('job_completed', onDone)
@@ -387,18 +400,20 @@ export function StudioPage({
     }
   }
 
-  const handleSelectSavedWorkflow = (wf: ComfyWorkflow | null) => {
+  const handleSelectSavedWorkflow = (wf: ComfyWorkflow | null, preserveParams = false) => {
     setSelectedWorkflowId(wf ? wf.id : null)
     setWorkflowBindings(wf?.bindings || {})
     if (wf) {
       setModelArch('custom')
-      const dp = wf.detected_params || {}
-      if (dp.steps) setSteps(dp.steps)
-      if (dp.cfg) setCfg(dp.cfg)
-      if (dp.width) setWidth(dp.width)
-      if (dp.height) setHeight(dp.height)
-      if (dp.sampler) setSampler(dp.sampler)
-      if (dp.scheduler) setScheduler(dp.scheduler)
+      if (!preserveParams) {
+        const dp = wf.detected_params || {}
+        if (dp.steps) setSteps(dp.steps)
+        if (dp.cfg !== undefined) setCfg(dp.cfg)
+        if (dp.width) setWidth(dp.width)
+        if (dp.height) setHeight(dp.height)
+        if (dp.sampler) setSampler(dp.sampler)
+        if (dp.scheduler) setScheduler(dp.scheduler)
+      }
     }
   }
 
@@ -409,8 +424,9 @@ export function StudioPage({
     setPositiveTags(preset.positive_tags)
     setNaturalPrompt(preset.natural_prompt || '')
     setNegativeTags(preset.negative_tags)
+    setLoras([])
     if (preset.params.steps) setSteps(preset.params.steps)
-    if (preset.params.cfg) setCfg(preset.params.cfg)
+    if (preset.params.cfg !== undefined) setCfg(preset.params.cfg)
     if (preset.params.width) setWidth(preset.params.width)
     if (preset.params.height) setHeight(preset.params.height)
     if (preset.params.sampler) setSampler(preset.params.sampler)
@@ -428,6 +444,10 @@ export function StudioPage({
       if (negativeRawOverride !== null) {
         setNegativeRawOverride((prev) => {
           const cur = (prev || '').trim()
+          const parsed = parseRawPromptToChips(cur, tagLookup, 'negative')
+          if (parsed.some((c) => c.text.toLowerCase() === key)) {
+            return composePromptString(parsed.filter((c) => c.text.toLowerCase() !== key))
+          }
           return cur ? `${cur.replace(/,\s*$/, '')}, ${formatted}` : formatted
         })
         return
@@ -444,6 +464,10 @@ export function StudioPage({
       if (positiveRawOverride !== null) {
         setPositiveRawOverride((prev) => {
           const cur = (prev || '').trim()
+          const parsed = parseRawPromptToChips(cur, tagLookup, 'positive')
+          if (parsed.some((c) => c.text.toLowerCase() === key)) {
+            return composePromptString(parsed.filter((c) => c.text.toLowerCase() !== key))
+          }
           return cur ? `${cur.replace(/,\s*$/, '')}, ${formatted}` : formatted
         })
         return
@@ -571,7 +595,8 @@ export function StudioPage({
     const skipPosCheck =
       modelArch === 'custom' &&
       !effectiveBindings.positive_node &&
-      !(activeWf?.workflow_json?.includes('{{positive}}'))
+      !activeWf?.has_placeholders &&
+      !activeWf?.workflow_json?.includes('{{positive}}')
 
     const compiled =
       positiveRawOverride !== null
@@ -664,7 +689,8 @@ export function StudioPage({
     }
   }
 
-  const activeJob = jobs.find((j) => j.status === 'running' || j.status === 'queued')
+  const activeJob =
+    jobs.find((j) => j.status === 'running') ?? jobs.find((j) => j.status === 'queued')
   const latestCompletedJob = jobs.find((j) => j.status === 'completed' && j.artifacts && j.artifacts.length > 0)
   const latestImages = useMemo(
     () =>
@@ -1111,10 +1137,16 @@ export function StudioPage({
         </div>
 
         <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
-          {/* Model Files */}
-          {modelArch !== 'custom' && (
+          {/* Model Files (also shown in custom workflow mode when user enabled model override) */}
+          {(modelArch !== 'custom' || overrideWorkflowModel) && (() => {
+            const activeCustomWf = modelArch === 'custom' ? workflows.find((w) => w.id === selectedWorkflowId) : undefined
+            const useCheckpointUi =
+              modelArch === 'illustrious' ||
+              (modelArch === 'custom' &&
+                Boolean(activeCustomWf?.bindings?.checkpoint_node || activeCustomWf?.model_arch === 'illustrious'))
+            return (
             <div className="space-y-2.5">
-              {modelArch === 'illustrious' ? (
+              {useCheckpointUi ? (
                 <div>
                   <label className="block text-[11px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
                     底模 Checkpoint (.safetensors)
@@ -1203,7 +1235,8 @@ export function StudioPage({
                 </>
               )}
 
-              {/* LoRA Stack */}
+              {/* LoRA Stack (built-in pipelines only; custom workflows manage their own LoRA nodes) */}
+              {modelArch !== 'custom' && (
               <div className="pt-1 space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>
@@ -1277,8 +1310,10 @@ export function StudioPage({
                   </div>
                 ))}
               </div>
+              )}
             </div>
-          )}
+            )
+          })()}
 
           {/* Resolution Presets */}
           <div className="space-y-2 pt-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>

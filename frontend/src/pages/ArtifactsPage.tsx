@@ -154,8 +154,12 @@ export function ArtifactsPage({
     loadMeta()
   }, [loadMeta, refreshSignal])
 
+  // Reset selection only when filters/view change, not when background generation triggers refreshSignal
   useEffect(() => {
     setSelectedIds(new Set())
+  }, [loadArtifacts])
+
+  useEffect(() => {
     loadArtifacts(1, false)
   }, [loadArtifacts, refreshSignal])
 

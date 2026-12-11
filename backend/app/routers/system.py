@@ -98,20 +98,21 @@ async def update_settings(payload: SettingsUpdate) -> dict[str, str]:
             set_setting(k, v, conn)
             if k == "comfyui_output_dir" and v.strip():
                 p = Path(v.strip()).expanduser()
-                if p.exists() and p.is_dir():
-                    norm = str(p.resolve())
-                    existing_wf = conn.execute("SELECT id FROM watched_folders WHERE path = ?", (norm,)).fetchone()
-                    if existing_wf:
-                        new_folder_id = int(existing_wf["id"])
-                    else:
-                        cur = conn.execute(
-                            """
-                            INSERT INTO watched_folders (name, path, is_default, enabled, created_at)
-                            VALUES (?, ?, 0, 1, ?)
-                            """,
-                            ("ComfyUI 输出目录 (零拷贝挂载)", norm, utc_now()),
-                        )
-                        new_folder_id = int(cur.lastrowid)
+                if not p.exists() or not p.is_dir():
+                    raise HTTPException(status_code=400, detail=f"ComfyUI 输出目录不存在或不是有效文件夹: {v.strip()}")
+                norm = str(p.resolve())
+                existing_wf = conn.execute("SELECT id FROM watched_folders WHERE path = ?", (norm,)).fetchone()
+                if existing_wf:
+                    new_folder_id = int(existing_wf["id"])
+                else:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO watched_folders (name, path, is_default, enabled, created_at)
+                        VALUES (?, ?, 0, 1, ?)
+                        """,
+                        ("ComfyUI 输出目录 (零拷贝挂载)", norm, utc_now()),
+                    )
+                    new_folder_id = int(cur.lastrowid)
         updated = get_settings(conn)
 
     if new_folder_id is not None:

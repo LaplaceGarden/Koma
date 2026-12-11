@@ -79,6 +79,7 @@ export interface ComfyWorkflow {
     denoise?: number
     model_name?: string
   }
+  has_placeholders?: boolean
   is_builtin: boolean
   use_count: number
   created_at: string

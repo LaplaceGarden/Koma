@@ -11,6 +11,8 @@ from typing import Any, Iterator
 from .config import DB_PATH, DEFAULT_OUTPUT_DIR, DEFAULT_SETTINGS, ensure_dirs
 
 _db_lock = threading.RLock()
+_shared_conn: sqlite3.Connection | None = None
+_shared_db_path: str = ""
 
 
 def utc_now() -> str:
@@ -29,18 +31,43 @@ def get_connection() -> sqlite3.Connection:
     return conn
 
 
+def _get_shared_connection() -> sqlite3.Connection:
+    global _shared_conn, _shared_db_path
+    target = str(DB_PATH.resolve())
+    if _shared_conn is not None and _shared_db_path != target:
+        try:
+            _shared_conn.close()
+        except Exception:
+            pass
+        _shared_conn = None
+    if _shared_conn is None:
+        _shared_conn = get_connection()
+        _shared_db_path = target
+    return _shared_conn
+
+
+def close_shared_connection() -> None:
+    global _shared_conn, _shared_db_path
+    with _db_lock:
+        if _shared_conn is not None:
+            try:
+                _shared_conn.close()
+            except Exception:
+                pass
+            _shared_conn = None
+            _shared_db_path = ""
+
+
 @contextmanager
 def db_session() -> Iterator[sqlite3.Connection]:
     with _db_lock:
-        conn = get_connection()
+        conn = _get_shared_connection()
         try:
             yield conn
             conn.commit()
         except Exception:
             conn.rollback()
             raise
-        finally:
-            conn.close()
 
 
 SCHEMA_SQL = """

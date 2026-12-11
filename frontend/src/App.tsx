@@ -121,10 +121,10 @@ export default function App() {
   }
 
   const handleReuseArtifactInStudio = (art: Artifact) => {
-    let posText = art.prompt || ''
-    const natText = art.natural_prompt || ''
+    let posText = (art.prompt || '').trim()
+    const natText = (art.natural_prompt || '').trim()
     if (natText && posText.endsWith(natText)) {
-      posText = posText.slice(0, posText.length - natText.length).replace(/,\s*$/, '')
+      posText = posText.slice(0, posText.length - natText.length).replace(/[,\s]+$/, '')
     }
     const posChips = parseRawPromptToChips(posText, tagLookup, 'positive')
     const negChips = parseRawPromptToChips(art.negative_prompt || '', tagLookup, 'negative')
@@ -139,9 +139,9 @@ export default function App() {
       mode: 'replace',
       model_arch: arch,
       model_name: art.model_name || undefined,
-      positive_tags: posChips.length ? posChips : undefined,
+      positive_tags: posChips,
       natural_prompt: natText,
-      negative_tags: negChips.length ? negChips : undefined,
+      negative_tags: negChips,
       steps: art.steps ?? undefined,
       cfg: art.cfg ?? undefined,
       width: art.width > 0 ? art.width : undefined,
@@ -157,7 +157,7 @@ export default function App() {
             strength_clip: l.strength_clip ?? 0.8,
             enabled: true,
           }))
-        : undefined,
+        : [],
     })
     setActiveTab('studio')
     push('已将产物提示词与采样参数复用到生图工作台', 'success')

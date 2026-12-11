@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import FRONTEND_DIST_DIR
-from .db import db_session, get_settings, init_db, utc_now
+from .db import close_shared_connection, db_session, get_settings, init_db, utc_now
 from .routers import artifacts, generate, system, tags, workflows
 from .storage_service import scan_watched_folders
 
@@ -37,11 +37,19 @@ def _allowed_local_origins() -> set[str]:
     origins = {
         f"http://127.0.0.1:{port}",
         f"http://localhost:{port}",
-        "http://127.0.0.1:5173",
-        "http://localhost:5173",
-        "http://127.0.0.1:4173",
-        "http://localhost:4173",
     }
+    # Only allow Vite dev-server cross-origin writes when explicitly in dev mode or frontend/dist is absent
+    is_dev = (
+        os.environ.get("KOMA_DEV", "").strip().lower() in ("1", "true", "yes")
+        or not (FRONTEND_DIST_DIR / "index.html").exists()
+    )
+    if is_dev:
+        origins.update({
+            "http://127.0.0.1:5173",
+            "http://localhost:5173",
+            "http://127.0.0.1:4173",
+            "http://localhost:4173",
+        })
     if configured_host and configured_host not in ("0.0.0.0", "::"):
         origins.add(f"http://{configured_host}:{port}")
     extra = os.environ.get("KOMA_ALLOWED_ORIGINS", "").strip()
@@ -78,6 +86,7 @@ async def lifespan(_app: FastAPI):
     if settings.get("auto_scan_on_start", "true").lower() == "true":
         asyncio.create_task(asyncio.to_thread(scan_watched_folders))
     yield
+    close_shared_connection()
 
 
 app = FastAPI(

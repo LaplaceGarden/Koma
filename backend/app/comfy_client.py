@@ -204,6 +204,24 @@ def inspect_comfy_workflow(raw_data: Any) -> dict[str, Any]:
         bindings["negative_node"] = text_candidates[1]["id"]
         bindings["negative_field"] = text_candidates[1]["field"]
 
+    # Ensure traced positive/negative nodes are always present in text_candidates
+    # (even for custom text node classes outside the default whitelist)
+    seen_text_ids = {c["id"] for c in text_candidates}
+    for b_key, f_key in (("positive_node", "positive_field"), ("negative_node", "negative_field")):
+        bnid = bindings.get(b_key)
+        if bnid and str(bnid) in valid_nodes and str(bnid) not in seen_text_ids:
+            bnode = valid_nodes[str(bnid)]
+            bfield = str(bindings.get(f_key) or "text")
+            bval = (bnode.get("inputs") or {}).get(bfield, "")
+            text_candidates.append({
+                "id": str(bnid),
+                "field": bfield,
+                "title": _node_title(str(bnid), bnode),
+                "class_type": str(bnode.get("class_type", "")),
+                "preview": str(bval)[:80] if isinstance(bval, str) else "",
+            })
+            seen_text_ids.add(str(bnid))
+
     return {
         "node_count": len(valid_nodes),
         "detected_arch": detected_arch,

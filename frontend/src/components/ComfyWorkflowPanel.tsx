@@ -17,7 +17,7 @@ interface ComfyWorkflowPanelProps {
   selectedWorkflowId: number | null
   bindingsOverride: ComfyWorkflowBindings
   overrideModel: boolean
-  onSelectWorkflow: (wf: ComfyWorkflow | null) => void
+  onSelectWorkflow: (wf: ComfyWorkflow | null, preserveParams?: boolean) => void
   onChangeBindings: (next: ComfyWorkflowBindings) => void
   onToggleOverrideModel: (next: boolean) => void
   onRefreshWorkflows: () => void
@@ -120,7 +120,7 @@ export function ComfyWorkflowPanel({
     try {
       const updated = await api.updateWorkflow(activeWf.id, { bindings: mergedBindings })
       onRefreshWorkflows()
-      onSelectWorkflow(updated)
+      onSelectWorkflow(updated, true)
       onNotify('节点映射已保存', 'success')
     } catch (err) {
       onNotify((err as Error).message, 'error')
