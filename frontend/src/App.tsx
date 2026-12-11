@@ -316,6 +316,7 @@ export default function App() {
         onNavigate={(id) => setLightboxId(id)}
         onUpdated={(art) => {
           setLastUpdatedArtifact(art)
+          setLightboxList((prev) => prev.map((x) => (x.id === art.id ? { ...x, ...art } : x)))
           loadTagData()
         }}
         onDeleted={() => {

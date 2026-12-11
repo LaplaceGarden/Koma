@@ -436,6 +436,67 @@ def run_all_tests() -> None:
 
             print("[PASS] 7. Code review P0/P1/P2/P3 regression tests all verified")
 
+            # 8. Round-2 Regression Tests (Custom Port Origin, DNS Rebinding Host/Sec-Fetch-Site, URL Normalization, Stored Empty Pos Node, Seed Cap)
+            # 8a. Same-origin custom port (e.g. --port 8080) allowed; DNS rebinding Host & cross-site Sec-Fetch-Site blocked (403)
+            ok_custom_port = client.post(
+                "/api/system/folders/scan",
+                headers={"Host": "127.0.0.1:8080", "Origin": "http://127.0.0.1:8080"},
+            )
+            assert ok_custom_port.status_code == 200, f"Custom port origin wrongly blocked: {ok_custom_port.status_code}"
+            dns_rebind = client.get("/api/artifacts", headers={"Host": "evil.example.com:7890"})
+            assert dns_rebind.status_code == 403
+            sec_fetch_block = client.get("/api/artifacts", headers={"Sec-Fetch-Site": "cross-site"})
+            assert sec_fetch_block.status_code == 403
+
+            # 8b. ComfyUI URL with #fragment / ?query normalized cleanly + comfyui_output_dir auto-scanned synchronously
+            norm_dir = TEST_DATA_DIR / "comfy_sync_out"
+            norm_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(cn_art["file_path"], norm_dir / "sync_check.webp")
+            url_norm_r = client.patch(
+                "/api/system/settings",
+                json={
+                    "settings": {
+                        "comfyui_url": "http://127.0.0.1:8188/?__theme=dark#top",
+                        "comfyui_output_dir": str(norm_dir),
+                    }
+                },
+            )
+            assert url_norm_r.status_code == 200
+            assert url_norm_r.json()["comfyui_url"] == "http://127.0.0.1:8188"
+            # Immediately indexed without waiting on an async background task!
+            sync_arts = client.get("/api/artifacts?q=sync_check.webp").json()
+            assert sync_arts["total"] == 1
+
+            # 8c. Stored custom workflow with no positive_node allows empty Studio positive tags
+            no_text_wf = client.post(
+                "/api/workflows",
+                json={
+                    "name": "纯采样无文本节点测试流",
+                    "workflow_json": '{"1":{"class_type":"EmptyLatentImage","inputs":{"width":512,"height":512,"batch_size":1}}}',
+                    "bindings": {},
+                },
+            ).json()
+            empty_pos_ok = client.post(
+                "/api/generate",
+                json={"engine": "sandbox", "model_arch": "custom", "workflow_id": no_text_wf["id"], "positive_tags": []},
+            )
+            assert empty_pos_ok.status_code == 200, empty_pos_ok.text
+            client.delete(f"/api/workflows/{no_text_wf['id']}")
+
+            # 8d. Out-of-range > uint64 seed rejected with 422
+            bad_seed = client.post(
+                "/api/generate",
+                json={
+                    "engine": "sandbox",
+                    "model_arch": "illustrious",
+                    "positive_tags": [{"text": "1girl", "weight": 1.0, "muted": False}],
+                    "seed": "999999999999999999999999",
+                },
+            )
+            assert bad_seed.status_code == 422
+
+            print("[PASS] 8. Round-2 review regressions (custom port, DNS rebind, URL normalize, sync scan, no-text wf, uint64 seed) verified")
+
         print("\nALL BACKEND TESTS PASSED!")
     finally:
         shutil.rmtree(TEST_DATA_DIR, ignore_errors=True)

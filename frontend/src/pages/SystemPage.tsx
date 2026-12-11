@@ -90,7 +90,7 @@ export function SystemPage({
       onRefreshStatus()
       onSettingsSaved?.()
       await loadAll()
-      onNotify('引擎与缓存配置已保存（如有新挂载目录将在后台自动扫描）', 'success')
+      onNotify('引擎与缓存配置已保存，监听目录已同步完成扫描', 'success')
     } catch (err) {
       onNotify((err as Error).message, 'error')
     } finally {

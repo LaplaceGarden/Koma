@@ -10,7 +10,7 @@ import {
   Trash,
   X,
 } from '@phosphor-icons/react'
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { useState, type KeyboardEvent } from 'react'
 import { composePromptString, lookupPromptTag, parseRawPromptToChips } from '../api/client'
 import type { ColorToken, PromptTag, PromptTagChip } from '../types'
 
@@ -19,6 +19,8 @@ interface PromptRibbonProps {
   polarity: 'positive' | 'negative'
   chips: PromptTagChip[]
   onChange: (next: PromptTagChip[]) => void
+  rawOverride?: string | null
+  onRawOverrideChange?: (raw: string | null) => void
   tagLookup: Map<string, PromptTag>
   placeholder?: string
   onCopy?: (text: string) => void
@@ -41,25 +43,24 @@ export function PromptRibbon({
   polarity,
   chips,
   onChange,
+  rawOverride,
+  onRawOverrideChange,
   tagLookup,
   placeholder,
   onCopy,
   onSaveTagToLibrary,
 }: PromptRibbonProps) {
   const [inputValue, setInputValue] = useState('')
-  const [rawMode, setRawMode] = useState(false)
-  const [rawDraft, setRawDraft] = useState('')
-  const localRawEditRef = useRef(false)
+  const [internalRaw, setInternalRaw] = useState<string | null>(null)
 
-  // Keep rawDraft synced when presets/artifacts update chips externally while rawMode is open
-  useEffect(() => {
-    if (!rawMode) return
-    if (localRawEditRef.current) {
-      localRawEditRef.current = false
-      return
-    }
-    setRawDraft(composePromptString(chips))
-  }, [chips, rawMode])
+  const isControlledRaw = onRawOverrideChange !== undefined
+  const activeRaw = isControlledRaw ? (rawOverride ?? null) : internalRaw
+  const rawMode = activeRaw !== null
+
+  const setRawValue = (val: string | null) => {
+    if (isControlledRaw) onRawOverrideChange?.(val)
+    else setInternalRaw(val)
+  }
 
   const fallbackColor: ColorToken = polarity === 'negative' ? 'red' : 'cyan'
 
@@ -117,23 +118,18 @@ export function PromptRibbon({
 
   const toggleRawMode = () => {
     if (!rawMode) {
-      setRawDraft(composePromptString(chips))
-      setRawMode(true)
+      setRawValue(composePromptString(chips))
     } else {
-      const parsed = parseRawPromptToChips(rawDraft, tagLookup, polarity)
+      const parsed = parseRawPromptToChips(activeRaw || '', tagLookup, polarity)
       onChange(parsed)
-      setRawMode(false)
+      setRawValue(null)
     }
   }
 
-  const handleRawDraftChange = (val: string) => {
-    setRawDraft(val)
-    localRawEditRef.current = true
-    onChange(parseRawPromptToChips(val, tagLookup, polarity))
-  }
-
-  const compiled = composePromptString(chips)
-  const activeCount = chips.filter((c) => !c.muted).length
+  const compiled = rawMode ? activeRaw || '' : composePromptString(chips)
+  const activeCount = rawMode
+    ? parseRawPromptToChips(activeRaw || '', tagLookup, polarity).length
+    : chips.filter((c) => !c.muted).length
 
   return (
     <div
@@ -154,7 +150,7 @@ export function PromptRibbon({
             {title}
           </span>
           <span className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
-            {activeCount}/{chips.length} 标签
+            {rawMode ? `纯文本 · 约 ${activeCount} 项` : `${activeCount}/${chips.length} 标签`}
           </span>
         </div>
 
@@ -163,34 +159,33 @@ export function PromptRibbon({
             type="button"
             onClick={toggleRawMode}
             className="btn-secondary px-2 py-0.5 text-[11px] flex items-center gap-1"
-            title={rawMode ? '解析回标签积木视图' : '切换为纯文本串编辑（方便粘贴 Civitai 提示词）'}
+            title={rawMode ? '解析并切回标签积木视图' : '切换为纯文本直写模式（完整保留原样文本与换行）'}
           >
             <Code size={13} />
-            <span>{rawMode ? '应用为标签' : '纯文本'}</span>
+            <span>{rawMode ? '切回标签' : '纯文本'}</span>
           </button>
           <button
             type="button"
             onClick={() => {
-              const txt = rawMode ? rawDraft : compiled
-              if (txt) {
-                navigator.clipboard?.writeText(txt).catch(() => {})
-                onCopy?.(txt)
+              if (compiled) {
+                navigator.clipboard?.writeText(compiled).catch(() => {})
+                onCopy?.(compiled)
               }
             }}
             className="btn-secondary p-1"
-            title="复制编译后的 Prompt 字符串"
+            title="复制当前 Prompt 字符串"
           >
             <Copy size={13} />
           </button>
-          {chips.length > 0 && (
+          {(rawMode ? Boolean(activeRaw) : chips.length > 0) && (
             <button
               type="button"
               onClick={() => {
                 onChange([])
-                setRawDraft('')
+                if (rawMode) setRawValue('')
               }}
               className="btn-secondary p-1"
-              title="清空全部标签"
+              title="清空全部"
             >
               <Trash size={13} style={{ color: 'var(--tok-red)' }} />
             </button>
@@ -202,14 +197,14 @@ export function PromptRibbon({
       {rawMode ? (
         <div className="space-y-2">
           <textarea
-            value={rawDraft}
-            onChange={(e) => handleRawDraftChange(e.target.value)}
+            value={activeRaw || ''}
+            onChange={(e) => setRawValue(e.target.value)}
             rows={3}
             className="input-control w-full p-2.5 font-mono text-xs resize-y"
-            placeholder="粘贴逗号分隔的 Booru Tag，支持权重写法如 (silver hair:1.2)..."
+            placeholder="直接输入或粘贴任意 Booru Tag / 多行提示词，支持权重如 (silver hair:1.2)..."
           />
           <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--text-muted)' }}>
-            <span>已实时同步至工作台，支持 (tag:1.2) 权重语法，点击右上角「切回标签」可按积木微调。</span>
+            <span>直写模式：生图时按原样发送（无光标跳动），点击右上角「切回标签」可解析为积木微调。</span>
           </div>
         </div>
       ) : (

@@ -84,7 +84,7 @@ export function TopBar({
           </div>
         </button>
 
-        <nav className="flex items-center gap-1" aria-label="主导航">
+        <nav className="flex items-center gap-1 min-w-0 overflow-x-auto" aria-label="主导航">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon
             const isActive = activeTab === item.id

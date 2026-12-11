@@ -14,7 +14,7 @@ import {
   X,
 } from '@phosphor-icons/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { api, composePromptString } from '../api/client'
+import { api, composePromptString, parseRawPromptToChips } from '../api/client'
 import { ComfyWorkflowPanel } from '../components/ComfyWorkflowPanel'
 import { ParameterTooltip } from '../components/ParameterTooltip'
 import { PromptRibbon } from '../components/PromptRibbon'
@@ -156,6 +156,8 @@ export function StudioPage({
     { text: 'backlighting', weight: 1.1, muted: false },
   ])
   const [naturalPrompt, setNaturalPrompt] = useState('')
+  const [positiveRawOverride, setPositiveRawOverride] = useState<string | null>(null)
+  const [negativeRawOverride, setNegativeRawOverride] = useState<string | null>(null)
   const [negativeTags, setNegativeTags] = useState<PromptTagChip[]>([
     { text: 'worst quality', weight: 1.0, muted: false },
     { text: 'low quality', weight: 1.0, muted: false },
@@ -193,14 +195,19 @@ export function StudioPage({
     return map
   }, [tags])
 
-  const activePositiveSet = useMemo(
-    () => new Set(positiveTags.map((t) => t.text.toLowerCase())),
-    [positiveTags],
-  )
-  const activeNegativeSet = useMemo(
-    () => new Set(negativeTags.map((t) => t.text.toLowerCase())),
-    [negativeTags],
-  )
+  const activePositiveSet = useMemo(() => {
+    if (positiveRawOverride !== null) {
+      return new Set(parseRawPromptToChips(positiveRawOverride, tagLookup, 'positive').map((t) => t.text.toLowerCase()))
+    }
+    return new Set(positiveTags.map((t) => t.text.toLowerCase()))
+  }, [positiveTags, positiveRawOverride, tagLookup])
+
+  const activeNegativeSet = useMemo(() => {
+    if (negativeRawOverride !== null) {
+      return new Set(parseRawPromptToChips(negativeRawOverride, tagLookup, 'negative').map((t) => t.text.toLowerCase()))
+    }
+    return new Set(negativeTags.map((t) => t.text.toLowerCase()))
+  }, [negativeTags, negativeRawOverride, tagLookup])
 
   const loadResourcesAndJobs = useCallback(async () => {
     try {
@@ -283,6 +290,16 @@ export function StudioPage({
       onRefreshSystemRef.current()
     }
 
+    const onCreated = (ev: MessageEvent) => {
+      try {
+        const job = JSON.parse(ev.data) as GenerationJob
+        setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)])
+      } catch {
+        // ignore
+      }
+    }
+
+    es.addEventListener('job_created', onCreated)
     es.addEventListener('job_update', onUpdate)
     es.addEventListener('job_completed', onDone)
     es.addEventListener('job_failed', onFail)
@@ -305,24 +322,40 @@ export function StudioPage({
     }
     if (incomingDraft.positive_tags) {
       if (isAppend) {
-        setPositiveTags((prev) => {
-          const seen = new Set(prev.map((c) => c.text.toLowerCase()))
-          const added = incomingDraft.positive_tags!.filter((c) => !seen.has(c.text.toLowerCase()))
-          return [...prev, ...added]
-        })
+        if (positiveRawOverride !== null) {
+          const toAdd = incomingDraft.positive_tags
+            .map((c) => (Math.abs(c.weight - 1) >= 0.01 ? `(${c.text}:${c.weight})` : c.text))
+            .join(', ')
+          setPositiveRawOverride((prev) => (prev && prev.trim() ? `${prev.replace(/,\s*$/, '')}, ${toAdd}` : toAdd))
+        } else {
+          setPositiveTags((prev) => {
+            const seen = new Set(prev.map((c) => c.text.toLowerCase()))
+            const added = incomingDraft.positive_tags!.filter((c) => !seen.has(c.text.toLowerCase()))
+            return [...prev, ...added]
+          })
+        }
       } else {
+        setPositiveRawOverride(null)
         setPositiveTags(incomingDraft.positive_tags)
       }
     }
     if (incomingDraft.natural_prompt !== undefined) setNaturalPrompt(incomingDraft.natural_prompt)
     if (incomingDraft.negative_tags) {
       if (isAppend) {
-        setNegativeTags((prev) => {
-          const seen = new Set(prev.map((c) => c.text.toLowerCase()))
-          const added = incomingDraft.negative_tags!.filter((c) => !seen.has(c.text.toLowerCase()))
-          return [...prev, ...added]
-        })
+        if (negativeRawOverride !== null) {
+          const toAdd = incomingDraft.negative_tags
+            .map((c) => (Math.abs(c.weight - 1) >= 0.01 ? `(${c.text}:${c.weight})` : c.text))
+            .join(', ')
+          setNegativeRawOverride((prev) => (prev && prev.trim() ? `${prev.replace(/,\s*$/, '')}, ${toAdd}` : toAdd))
+        } else {
+          setNegativeTags((prev) => {
+            const seen = new Set(prev.map((c) => c.text.toLowerCase()))
+            const added = incomingDraft.negative_tags!.filter((c) => !seen.has(c.text.toLowerCase()))
+            return [...prev, ...added]
+          })
+        }
       } else {
+        setNegativeRawOverride(null)
         setNegativeTags(incomingDraft.negative_tags)
       }
     }
@@ -371,6 +404,8 @@ export function StudioPage({
 
   const applyPreset = (preset: PromptPreset) => {
     setModelArch(preset.model_arch)
+    setPositiveRawOverride(null)
+    setNegativeRawOverride(null)
     setPositiveTags(preset.positive_tags)
     setNaturalPrompt(preset.natural_prompt || '')
     setNegativeTags(preset.negative_tags)
@@ -387,7 +422,16 @@ export function StudioPage({
 
   const toggleLibraryTag = (tag: PromptTag) => {
     const key = tag.text.toLowerCase()
+    const formatted =
+      Math.abs(tag.default_weight - 1) >= 0.01 ? `(${tag.text}:${tag.default_weight})` : tag.text
     if (tag.polarity === 'negative') {
+      if (negativeRawOverride !== null) {
+        setNegativeRawOverride((prev) => {
+          const cur = (prev || '').trim()
+          return cur ? `${cur.replace(/,\s*$/, '')}, ${formatted}` : formatted
+        })
+        return
+      }
       if (activeNegativeSet.has(key)) {
         setNegativeTags((prev) => prev.filter((c) => c.text.toLowerCase() !== key))
       } else {
@@ -397,6 +441,13 @@ export function StudioPage({
         ])
       }
     } else {
+      if (positiveRawOverride !== null) {
+        setPositiveRawOverride((prev) => {
+          const cur = (prev || '').trim()
+          return cur ? `${cur.replace(/,\s*$/, '')}, ${formatted}` : formatted
+        })
+        return
+      }
       if (activePositiveSet.has(key)) {
         setPositiveTags((prev) => prev.filter((c) => c.text.toLowerCase() !== key))
       } else {
@@ -431,8 +482,13 @@ export function StudioPage({
     }
   }
 
-  const buildPayload = useCallback(
-    () => ({
+  const buildPayload = useCallback(() => {
+    const rawPos =
+      positiveRawOverride !== null
+        ? [positiveRawOverride.trim(), naturalPrompt.trim()].filter(Boolean).join(', ')
+        : null
+    const rawNeg = negativeRawOverride !== null ? negativeRawOverride.trim() : null
+    return {
       engine: engineMode,
       model_arch: modelArch,
       checkpoint,
@@ -444,6 +500,8 @@ export function StudioPage({
       positive_tags: positiveTags,
       natural_prompt: naturalPrompt,
       negative_tags: negativeTags,
+      raw_positive_override: rawPos,
+      raw_negative_override: rawNeg,
       steps,
       cfg,
       width: clampDim(width),
@@ -457,8 +515,8 @@ export function StudioPage({
       workflow_bindings: modelArch === 'custom' ? workflowBindings : null,
       override_workflow_model: modelArch === 'custom' ? overrideWorkflowModel : false,
       filename_prefix: 'Koma',
-    }),
-    [
+    }
+  }, [
       engineMode,
       modelArch,
       checkpoint,
@@ -470,6 +528,8 @@ export function StudioPage({
       positiveTags,
       naturalPrompt,
       negativeTags,
+      positiveRawOverride,
+      negativeRawOverride,
       steps,
       cfg,
       width,
@@ -482,8 +542,7 @@ export function StudioPage({
       selectedWorkflowId,
       workflowBindings,
       overrideWorkflowModel,
-    ],
-  )
+    ])
 
   const handleGenerate = useCallback(async () => {
     if (submitting) return
@@ -491,11 +550,17 @@ export function StudioPage({
       onNotify('请先在「ComfyUI 工作流」面板中选择或导入一个工作流', 'error')
       return
     }
+    const activeWf = modelArch === 'custom' ? workflows.find((w) => w.id === selectedWorkflowId) : undefined
+    const effectiveBindings = { ...(activeWf?.bindings || {}), ...workflowBindings }
     const skipPosCheck =
       modelArch === 'custom' &&
-      'positive_node' in workflowBindings &&
-      !workflowBindings.positive_node
-    const compiled = composePromptString(positiveTags, naturalPrompt)
+      !effectiveBindings.positive_node &&
+      !(activeWf?.workflow_json?.includes('{{positive}}'))
+
+    const compiled =
+      positiveRawOverride !== null
+        ? [positiveRawOverride.trim(), naturalPrompt.trim()].filter(Boolean).join(', ')
+        : composePromptString(positiveTags, naturalPrompt)
     if (!compiled.trim() && !skipPosCheck) {
       onNotify('请先点选或输入至少一个正向提示词标签', 'error')
       return
@@ -515,7 +580,18 @@ export function StudioPage({
     } finally {
       setSubmitting(false)
     }
-  }, [submitting, modelArch, selectedWorkflowId, workflowBindings, positiveTags, naturalPrompt, buildPayload, onNotify])
+  }, [
+    submitting,
+    modelArch,
+    selectedWorkflowId,
+    workflows,
+    workflowBindings,
+    positiveRawOverride,
+    positiveTags,
+    naturalPrompt,
+    buildPayload,
+    onNotify,
+  ])
 
   // Keyboard shortcut Ctrl+Enter / Cmd+Enter ONLY when Studio tab is active and no modal is open
   useEffect(() => {
@@ -536,13 +612,21 @@ export function StudioPage({
       return
     }
     try {
+      const posChipsToSave =
+        positiveRawOverride !== null
+          ? parseRawPromptToChips(positiveRawOverride, tagLookup, 'positive')
+          : positiveTags
+      const negChipsToSave =
+        negativeRawOverride !== null
+          ? parseRawPromptToChips(negativeRawOverride, tagLookup, 'negative')
+          : negativeTags
       await api.createPreset({
         name: presetName.trim(),
         description: presetDesc.trim(),
         model_arch: modelArch,
-        positive_tags: positiveTags,
+        positive_tags: posChipsToSave,
         natural_prompt: naturalPrompt,
-        negative_tags: negativeTags,
+        negative_tags: negChipsToSave,
         params: { steps, cfg, width, height, sampler, scheduler, denoise, batch_size: batchSize },
       })
       setShowPresetSave(false)
@@ -782,6 +866,8 @@ export function StudioPage({
           polarity="positive"
           chips={positiveTags}
           onChange={setPositiveTags}
+          rawOverride={positiveRawOverride}
+          onRawOverrideChange={setPositiveRawOverride}
           tagLookup={tagLookup}
           placeholder="输入英文 Booru 标签按回车添加，或在左侧点击标签..."
           onCopy={() => onNotify('已复制正向提示词', 'success')}
@@ -820,6 +906,8 @@ export function StudioPage({
           polarity="negative"
           chips={negativeTags}
           onChange={setNegativeTags}
+          rawOverride={negativeRawOverride}
+          onRawOverrideChange={setNegativeRawOverride}
           tagLookup={tagLookup}
           placeholder="输入排除词..."
           onCopy={() => onNotify('已复制负向提示词', 'success')}
@@ -869,7 +957,12 @@ export function StudioPage({
                   onClick={async () => {
                     try {
                       await api.cancelJob(activeJob.id)
-                      onNotify('已发送中断信号', 'info')
+                      setJobs((prev) =>
+                        prev.map((j) => (j.id === activeJob.id ? { ...j, status: 'cancelled' } : j)),
+                      )
+                      api.getJobs(16).then(setJobs).catch(() => {})
+                      onRefreshSystem()
+                      onNotify('已中止生成任务', 'info')
                     } catch (err) {
                       onNotify((err as Error).message, 'error')
                     }

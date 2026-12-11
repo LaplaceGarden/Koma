@@ -32,6 +32,10 @@ def main() -> None:
     parser.add_argument("--open", dest="open_browser", action="store_true", help="Open browser automatically")
     args = parser.parse_args()
 
+    # Sync CLI --host / --port to env BEFORE importing app.main so CORS & local origin guard match!
+    os.environ["KOMA_HOST"] = str(args.host)
+    os.environ["KOMA_PORT"] = str(args.port)
+
     url = f"http://{args.host}:{args.port}"
     print(f"\n  Koma Workbench running at {url}")
     print("  Zero VRAM overhead | Zero-copy disk indexing | Press Ctrl+C to stop.\n")

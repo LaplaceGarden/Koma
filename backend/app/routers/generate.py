@@ -331,13 +331,37 @@ async def submit_generation(req: GenerateRequest) -> dict[str, Any]:
     if req.model_arch == "custom" and req.workflow_id is None and not req.custom_workflow_json:
         raise HTTPException(status_code=400, detail="请先在「ComfyUI 工作流」面板中选择或导入一个工作流。")
 
-    # Allow empty Studio positive tags if custom workflow explicitly chose not to override positive_node
-    skip_pos_override = (
-        req.model_arch == "custom"
-        and req.workflow_bindings is not None
-        and "positive_node" in req.workflow_bindings
-        and not req.workflow_bindings.get("positive_node")
-    )
+    # Allow empty Studio positive tags whenever the effective custom workflow has no positive_node
+    # bound (neither in DB stored bindings nor in request override) and uses no {{positive}} placeholder
+    skip_pos_override = False
+    if req.model_arch == "custom":
+        effective_bindings: dict[str, Any] = {}
+        wf_json_text = req.custom_workflow_json or ""
+        if req.workflow_id is not None:
+            with db_session() as conn:
+                wf_row = conn.execute(
+                    "SELECT workflow_json, bindings_json FROM comfy_workflows WHERE id = ?",
+                    (req.workflow_id,),
+                ).fetchone()
+                if not wf_row:
+                    raise HTTPException(status_code=404, detail="所选 ComfyUI 工作流不存在")
+                wf_json_text = str(wf_row["workflow_json"] or "")
+                effective_bindings = json.loads(wf_row["bindings_json"] or "{}")
+        elif req.custom_workflow_json:
+            try:
+                effective_bindings = inspect_comfy_workflow(req.custom_workflow_json)["bindings"]
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+
+        if req.workflow_bindings:
+            for k, v in req.workflow_bindings.items():
+                effective_bindings[k] = "" if v is None else v
+
+        has_pos_node = bool(effective_bindings.get("positive_node"))
+        has_pos_placeholder = "{{positive}}" in wf_json_text
+        if not has_pos_node and not has_pos_placeholder:
+            skip_pos_override = True
+
     if not pos.strip() and not skip_pos_override:
         raise HTTPException(status_code=400, detail="请至少添加一个正向 Prompt 标签或场景描述")
 
@@ -474,6 +498,7 @@ async def cancel_job(job_id: str) -> dict[str, Any]:
         except Exception:
             pass
     _update_job(job_id, status="cancelled", finished_at=utc_now())
+    await _broadcast("job_update", {"id": job_id, "status": "cancelled"})
     return {"ok": True, "id": job_id}
 
 

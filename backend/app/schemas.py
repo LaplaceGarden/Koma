@@ -129,9 +129,12 @@ class GenerateRequest(BaseModel):
         if isinstance(v, bool):
             raise ValueError("seed 必须是整数")
         try:
-            return int(str(v).strip())
+            parsed = int(str(v).strip())
         except (TypeError, ValueError):
             raise ValueError("seed 必须是整数或 -1")
+        if parsed < -1 or parsed > 0xFFFFFFFFFFFFFFFF:
+            raise ValueError("seed 超出有效 64 位无符号整数范围 (-1 ~ 18446744073709551615)")
+        return parsed
     workflow_id: Optional[int] = None
     workflow_bindings: Optional[dict[str, Any]] = None
     override_workflow_model: bool = False

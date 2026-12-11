@@ -201,6 +201,14 @@ def scan_watched_folders(folder_id: int | None = None) -> dict[str, Any]:
     removed = 0
     errors: list[str] = []
 
+    # Hoist global indexed-path snapshot ONCE outside the folder loop (avoids N full-table scans!)
+    with db_session() as conn:
+        all_path_rows = conn.execute("SELECT id, file_path, file_size, file_mtime, folder_id FROM artifacts").fetchall()
+    global_map: dict[str, tuple[int, int, float, int | None]] = {
+        r["file_path"]: (int(r["id"]), int(r["file_size"]), float(r["file_mtime"]), r["folder_id"])
+        for r in all_path_rows
+    }
+
     for folder in folders_list:
         root = Path(folder["path"])
         fid = int(folder["id"])
@@ -208,24 +216,18 @@ def scan_watched_folders(folder_id: int | None = None) -> dict[str, Any]:
             errors.append(f"目录不存在或不可访问: {folder['path']}")
             continue
 
-        # 1. Snapshot existing indexed entries in memory (single SQLite query)
-        with db_session() as conn:
-            existing_rows = conn.execute(
-                "SELECT id, file_path, file_size, file_mtime, folder_id FROM artifacts WHERE folder_id = ?",
-                (fid,),
-            ).fetchall()
-            # Also check global paths (in case a file was preserved when a folder was unmounted)
-            all_path_rows = conn.execute("SELECT id, file_path, file_size, file_mtime FROM artifacts").fetchall()
-
-        folder_map = {r["file_path"]: (int(r["id"]), int(r["file_size"]), float(r["file_mtime"])) for r in existing_rows}
-        global_map = {r["file_path"]: (int(r["id"]), int(r["file_size"]), float(r["file_mtime"])) for r in all_path_rows}
+        folder_map = {
+            fp: (aid, sz, mt)
+            for fp, (aid, sz, mt, f_id) in global_map.items()
+            if f_id == fid
+        }
 
         seen_paths: set[str] = set()
         to_insert: list[tuple[Any, ...]] = []
         to_update: list[tuple[Any, ...]] = []
         now = utc_now()
 
-        # 2. Walk disk without holding DB lock; parse metadata ONLY for new or modified files
+        # Walk disk without holding DB lock; parse metadata ONLY for new or modified files
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if not d.startswith(".")]
             for fname in filenames:
@@ -240,9 +242,9 @@ def scan_watched_folders(folder_id: int | None = None) -> dict[str, Any]:
                     file_mtime = st.st_mtime
                     prev = global_map.get(norm)
                     if prev and prev[1] == file_size and abs(prev[2] - file_mtime) < 0.01:
-                        # Re-attach folder_id if previously orphaned
                         if norm not in folder_map:
                             to_update.append(("reattach", fid, now, prev[0]))
+                            global_map[norm] = (prev[0], file_size, file_mtime, fid)
                             updated += 1
                         else:
                             unchanged += 1
@@ -282,6 +284,7 @@ def scan_watched_folders(folder_id: int | None = None) -> dict[str, Any]:
                             now,
                             prev[0],
                         ))
+                        global_map[norm] = (prev[0], file_size, file_mtime, fid)
                         updated += 1
                     else:
                         to_insert.append((
@@ -312,11 +315,15 @@ def scan_watched_folders(folder_id: int | None = None) -> dict[str, Any]:
                             created_ts,
                             now,
                         ))
+                        global_map[norm] = (0, file_size, file_mtime, fid)
                         indexed += 1
                 except Exception as exc:
                     errors.append(f"{fname}: {exc}")
 
-        missing_ids = [aid for fpath, (aid, _sz, _mt) in folder_map.items() if fpath not in seen_paths]
+        missing_paths = [fpath for fpath in folder_map.keys() if fpath not in seen_paths]
+        missing_ids = [folder_map[fpath][0] for fpath in missing_paths]
+        for fpath in missing_paths:
+            global_map.pop(fpath, None)
 
         # 3. Apply all inserts, updates, and missing-file prunes in ONE single transaction
         with db_session() as conn:
@@ -681,21 +688,20 @@ def deduplicate_artifacts(
 
 
 def _pick_unique_webp_path(src_path: Path) -> Path:
-    """Pick a WebP destination path guaranteed not to collide on disk OR in SQLite artifacts table."""
-    with db_session() as conn:
-        existing_paths = {
-            r[0]
-            for r in conn.execute(
-                "SELECT file_path FROM artifacts WHERE file_path LIKE ?",
-                (f"{str(src_path.parent.resolve())}%",),
-            ).fetchall()
-        }
+    """Pick a WebP destination path guaranteed not to collide on disk OR in SQLite (exact check, no LIKE wildcards)."""
     candidate = src_path.with_suffix(".webp")
     idx = 1
-    while candidate.exists() or _normalize_path(candidate) in existing_paths:
-        candidate = src_path.with_name(f"{src_path.stem}_opt{idx}.webp")
-        idx += 1
-    return candidate
+    with db_session() as conn:
+        while True:
+            norm_cand = _normalize_path(candidate)
+            in_db = conn.execute(
+                "SELECT 1 FROM artifacts WHERE LOWER(file_path) = LOWER(?) LIMIT 1",
+                (norm_cand,),
+            ).fetchone()
+            if not candidate.exists() and in_db is None:
+                return candidate
+            candidate = src_path.with_name(f"{src_path.stem}_opt{idx}.webp")
+            idx += 1
 
 
 def convert_artifact_to_webp(
@@ -773,7 +779,16 @@ def convert_artifact_to_webp(
     new_mtime = dst_path.stat().st_mtime
     norm_dst = _normalize_path(dst_path)
 
-    # Commit DB update FIRST; only remove source PNG after DB succeeds!
+    # Atomically move src_path aside BEFORE touching SQLite so Windows locked files fail cleanly
+    # without leaving duplicate PNG + WebP files or misreporting saved_bytes!
+    bak_path = src_path.with_name(f".koma_bak_{os.getpid()}_{src_path.name}")
+    try:
+        os.replace(src_path, bak_path)
+    except OSError as exc:
+        dst_path.unlink(missing_ok=True)
+        raise PermissionError(f"原图正被其他程序占用，已跳过转换 ({src_path.name}): {exc}")
+
+    # Commit DB update; if DB fails, seamlessly restore bak_path -> src_path and remove dst_path!
     try:
         with db_session() as conn:
             conn.execute(
@@ -794,11 +809,15 @@ def convert_artifact_to_webp(
                 ),
             )
     except Exception:
+        try:
+            os.replace(bak_path, src_path)
+        except OSError:
+            pass
         dst_path.unlink(missing_ok=True)
         raise
 
     try:
-        src_path.unlink(missing_ok=True)
+        bak_path.unlink(missing_ok=True)
     except OSError:
         pass
 

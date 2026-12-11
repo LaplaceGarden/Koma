@@ -91,16 +91,21 @@ export function ArtifactsPage({
   // Apply in-place artifact edits from Lightbox without resetting pagination scroll!
   useEffect(() => {
     if (!updatedArtifact) return
+    const shouldRemove =
+      (viewMode === 'favorites' && !updatedArtifact.is_favorite) ||
+      (selectedAlbumId !== null && updatedArtifact.album_id !== selectedAlbumId) ||
+      (minRating > 0 && updatedArtifact.rating < minRating)
+
     setItems((prev) => {
-      if (viewMode === 'favorites' && !updatedArtifact.is_favorite) {
-        return prev.filter((x) => x.id !== updatedArtifact.id)
-      }
-      if (selectedAlbumId !== null && updatedArtifact.album_id !== selectedAlbumId) {
+      const existed = prev.some((x) => x.id === updatedArtifact.id)
+      if (!existed) return prev
+      if (shouldRemove) {
+        setTotal((t) => Math.max(0, t - 1))
         return prev.filter((x) => x.id !== updatedArtifact.id)
       }
       return prev.map((x) => (x.id === updatedArtifact.id ? { ...x, ...updatedArtifact } : x))
     })
-  }, [updatedArtifact, viewMode, selectedAlbumId])
+  }, [updatedArtifact, viewMode, selectedAlbumId, minRating])
 
   const loadArtifacts = useCallback(
     async (targetPage: number, append = false) => {

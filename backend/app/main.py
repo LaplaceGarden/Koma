@@ -4,6 +4,7 @@ import asyncio
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,8 +17,23 @@ from .routers import artifacts, generate, system, tags, workflows
 from .storage_service import scan_watched_folders
 
 
+def _allowed_local_hosts() -> set[str]:
+    hosts = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
+    configured = os.environ.get("KOMA_HOST", "").strip()
+    if configured and configured not in ("0.0.0.0", "::"):
+        hosts.add(configured.lower())
+    extra = os.environ.get("KOMA_ALLOWED_ORIGINS", "").strip()
+    if extra:
+        for item in extra.split(","):
+            parsed = urlparse(item.strip())
+            if parsed.hostname:
+                hosts.add(parsed.hostname.lower())
+    return hosts
+
+
 def _allowed_local_origins() -> set[str]:
     port = os.environ.get("KOMA_PORT", "7890")
+    configured_host = os.environ.get("KOMA_HOST", "127.0.0.1").strip()
     origins = {
         f"http://127.0.0.1:{port}",
         f"http://localhost:{port}",
@@ -28,6 +44,8 @@ def _allowed_local_origins() -> set[str]:
         "http://127.0.0.1:4173",
         "http://localhost:4173",
     }
+    if configured_host and configured_host not in ("0.0.0.0", "::"):
+        origins.add(f"http://{configured_host}:{port}")
     extra = os.environ.get("KOMA_ALLOWED_ORIGINS", "").strip()
     if extra:
         for item in extra.split(","):
@@ -81,14 +99,46 @@ app.add_middleware(
 
 @app.middleware("http")
 async def local_origin_guard(request: Request, call_next):
-    """Block cross-origin write requests from arbitrary third-party web pages."""
-    if request.method in ("POST", "PATCH", "PUT", "DELETE"):
-        origin = request.headers.get("origin")
-        if origin and origin.rstrip("/") not in ALLOWED_ORIGINS:
+    """
+    Protect local workbench APIs from both cross-origin browser writes and DNS Rebinding:
+    1) Validate Host header hostname against allowed local hosts.
+    2) Reject explicit browser cross-site fetches (Sec-Fetch-Site: cross-site) on /api/*.
+    3) Require Origin on write requests to match allowed local origins OR the validated request Host.
+    """
+    allowed_hosts = _allowed_local_hosts()
+    host_header = (request.headers.get("host") or "").strip()
+    if host_header:
+        parsed_host = urlparse(f"http://{host_header}")
+        req_hostname = (parsed_host.hostname or "").lower()
+        if req_hostname and req_hostname not in allowed_hosts:
             return JSONResponse(
-                {"detail": "Forbidden: cross-origin write request blocked"},
+                {"detail": "Forbidden: invalid Host header"},
                 status_code=403,
             )
+
+    if request.url.path.startswith("/api"):
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").lower()
+        if sec_fetch_site == "cross-site":
+            return JSONResponse(
+                {"detail": "Forbidden: cross-site API request blocked"},
+                status_code=403,
+            )
+
+    if request.method in ("POST", "PATCH", "PUT", "DELETE"):
+        origin = request.headers.get("origin")
+        if origin:
+            clean_origin = origin.rstrip("/")
+            allowed_origins = _allowed_local_origins()
+            same_local_host = False
+            if host_header:
+                o_parsed = urlparse(clean_origin)
+                if o_parsed.scheme in ("http", "https") and o_parsed.netloc.lower() == host_header.lower():
+                    same_local_host = True
+            if clean_origin not in allowed_origins and not same_local_host:
+                return JSONResponse(
+                    {"detail": "Forbidden: cross-origin write request blocked"},
+                    status_code=403,
+                )
     return await call_next(request)
 
 

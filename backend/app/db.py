@@ -18,6 +18,8 @@ def utc_now() -> str:
 
 
 def get_connection() -> sqlite3.Connection:
+    if not DB_PATH.parent.exists():
+        ensure_dirs()
     conn = sqlite3.connect(str(DB_PATH), check_same_thread=False, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA synchronous=NORMAL;")

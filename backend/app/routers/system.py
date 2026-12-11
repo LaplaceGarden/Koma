@@ -74,11 +74,13 @@ ALLOWED_SETTING_KEYS = set(DEFAULT_SETTINGS.keys())
 
 
 def _validate_comfyui_url(raw_url: str) -> str:
-    url = raw_url.strip().rstrip("/")
+    url = raw_url.strip()
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise HTTPException(status_code=400, detail="ComfyUI 地址必须是合法的 http:// 或 https:// URL")
-    return url
+    # Strip #fragment and ?query pasted from browser address bar (e.g. http://127.0.0.1:8188/#)
+    clean_path = parsed.path.rstrip("/")
+    return f"{parsed.scheme}://{parsed.netloc}{clean_path}"
 
 
 @router.patch("/settings")
@@ -113,7 +115,8 @@ async def update_settings(payload: SettingsUpdate) -> dict[str, str]:
         updated = get_settings(conn)
 
     if new_folder_id is not None:
-        asyncio.create_task(asyncio.to_thread(scan_watched_folders, new_folder_id))
+        # Wait for the fast incremental scan so the response immediately reflects newly indexed images
+        await asyncio.to_thread(scan_watched_folders, new_folder_id)
     return updated
 
 

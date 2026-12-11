@@ -10,7 +10,7 @@ import {
   Sparkle,
   Tag,
 } from '@phosphor-icons/react'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ActiveTab } from '../types'
 
 interface GuidePageProps {
@@ -36,6 +36,29 @@ const SECTIONS: SectionMeta[] = [
 
 export function GuidePage({ onJumpTab }: GuidePageProps) {
   const [activeId, setActiveId] = useState<string>('overview')
+  const scrollContainerRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    const root = scrollContainerRef.current
+    if (!root || typeof IntersectionObserver === 'undefined') return
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const visible = entries
+          .filter((e) => e.isIntersecting)
+          .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)
+        if (visible.length > 0) {
+          const id = visible[0].target.id.replace(/^guide-/, '')
+          if (id) setActiveId(id)
+        }
+      },
+      { root, rootMargin: '-12% 0px -65% 0px', threshold: 0.01 },
+    )
+    for (const s of SECTIONS) {
+      const el = document.getElementById(`guide-${s.id}`)
+      if (el) observer.observe(el)
+    }
+    return () => observer.disconnect()
+  }, [])
 
   const scrollTo = (id: string) => {
     setActiveId(id)
@@ -101,7 +124,7 @@ export function GuidePage({ onJumpTab }: GuidePageProps) {
       </aside>
 
       {/* Main Comfortable Reading Column */}
-      <div className="h-full overflow-y-auto p-4 md:p-6">
+      <div ref={scrollContainerRef} className="h-full overflow-y-auto p-4 md:p-6">
         <article className="max-w-[820px] mx-auto space-y-6 pb-12">
           {/* Intro Header */}
           <header className="surface-card p-5 space-y-3">
