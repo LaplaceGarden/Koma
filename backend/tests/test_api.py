@@ -537,6 +537,18 @@ def run_all_tests() -> None:
 
             print("[PASS] 9. Port availability & fallback probe (loopback, 0.0.0.0, [::] dual-stack) verified")
 
+            # 10. Built-in offline dictionary, LAN proxy bypass, A1111 LoRA stripping & CFG=0
+            from test_dict_and_fixes import (
+                test_a1111_lora_stripping_and_cfg_zero,
+                test_comfy_proxy_bypass_rules,
+                test_tag_dictionary_full_coverage_and_ranking,
+            )
+
+            test_tag_dictionary_full_coverage_and_ranking()
+            test_comfy_proxy_bypass_rules()
+            test_a1111_lora_stripping_and_cfg_zero()
+            print("[PASS] 10. Built-in offline dictionary, proxy bypass, LoRA stripping & CFG=0 verified")
+
         print("\nALL BACKEND TESTS PASSED!")
     finally:
         shutil.rmtree(TEST_DATA_DIR, ignore_errors=True)

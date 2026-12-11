@@ -247,6 +247,7 @@ export function TagsPage({
   }
 
   const deleteTagItem = async (t: PromptTag) => {
+    if (!window.confirm(`确定从标签库中永久删除标签「${t.text}」吗？`)) return
     try {
       await api.deleteTag(t.id)
       setSelectedTagIds((prev) => {
@@ -599,9 +600,7 @@ export function TagsPage({
                     key={t.id}
                     onContextMenu={(e) => {
                       e.preventDefault()
-                      if (window.confirm(`确定从标签库中永久删除标签「${t.text}」吗？`)) {
-                        deleteTagItem(t)
-                      }
+                      deleteTagItem(t)
                     }}
                     title="右键删除该标签（需确认）"
                     className={`rounded-lg border p-3 flex flex-col justify-between gap-2 transition-colors ${
@@ -843,8 +842,9 @@ export function TagsPage({
                     const nextId = Number(e.target.value)
                     setTagCatId(nextId)
                     const cat = categories.find((c) => c.id === nextId)
-                    if (cat && (cat.slug === 'negative' || cat.name.includes('负向'))) {
-                      setTagPolarity('negative')
+                    if (cat) {
+                      const isNeg = cat.slug === 'negative' || cat.name.includes('负向')
+                      setTagPolarity(isNeg ? 'negative' : 'positive')
                     }
                   }}
                   className="input-control w-full px-2 py-1.5 text-xs"
@@ -952,7 +952,15 @@ export function TagsPage({
             <div className="grid grid-cols-3 gap-2">
               <select
                 value={batchCatId}
-                onChange={(e) => setBatchCatId(Number(e.target.value))}
+                onChange={(e) => {
+                  const nextId = Number(e.target.value)
+                  setBatchCatId(nextId)
+                  const cat = categories.find((c) => c.id === nextId)
+                  if (cat) {
+                    const isNeg = cat.slug === 'negative' || cat.name.includes('负向')
+                    setBatchPolarity(isNeg ? 'negative' : 'positive')
+                  }
+                }}
                 className="input-control px-2 py-1.5 text-xs"
               >
                 {categories.map((c) => (

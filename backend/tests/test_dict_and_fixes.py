@@ -32,6 +32,10 @@ def test_tag_dictionary_full_coverage_and_ranking() -> None:
 
     tshirt_hits = tag_dictionary.search("T恤", 5)
     assert tshirt_hits, "Mixed-case CJK query 'T恤' returned empty"
+    ba_hits = tag_dictionary.search("碧蓝档案", 5)
+    assert any(h["tag"] == "blue archive" for h in ba_hits), f"Comma-separated alias 碧蓝档案 missed blue archive: {ba_hits}"
+    th_hits = tag_dictionary.search("东方Project", 5)
+    assert any(h["tag"] == "touhou" for h in th_hits), f"Parenthesized alias 东方Project missed touhou: {th_hits}"
     assert tag_dictionary.lookup("1girl") == "1个女孩"
     assert tag_dictionary.lookup("highres") == "高分辨率"
 

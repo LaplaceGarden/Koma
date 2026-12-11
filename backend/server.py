@@ -95,7 +95,8 @@ def main() -> None:
     os.environ["KOMA_HOST"] = str(args.host)
     os.environ["KOMA_PORT"] = str(args.port)
 
-    url = f"http://{args.host}:{args.port}"
+    browse_host = "127.0.0.1" if args.host in ("", "0.0.0.0", "::") else args.host
+    url = f"http://{browse_host}:{args.port}"
     print(f"\n  Koma Workbench running at {url}")
     print("  Zero VRAM overhead | Zero-copy disk indexing | Press Ctrl+C to stop.\n")
 

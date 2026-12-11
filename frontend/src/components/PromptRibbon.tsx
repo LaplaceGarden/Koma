@@ -228,6 +228,21 @@ export function PromptRibbon({
     }
     if (e.key === 'Enter' || e.key === ',') {
       e.preventDefault()
+      const trimmed = inputValue.trim()
+      // If user hits Enter on a single CJK search word before the 90ms debounce finishes,
+      // resolve via offline dictionary first instead of inserting raw Chinese text as an English tag.
+      if (e.key === 'Enter' && trimmed && !trimmed.includes(',') && /[\u4e00-\u9fff]/.test(trimmed)) {
+        const reqId = ++searchReqRef.current
+        api
+          .searchTagDict(trimmed, 1)
+          .then((res) => {
+            if (searchReqRef.current !== reqId) return
+            if (res.length > 0) insertSuggestion(res[0])
+            else addFromInput()
+          })
+          .catch(() => addFromInput())
+        return
+      }
       addFromInput()
     } else if (e.key === 'Backspace' && !inputValue && chips.length > 0) {
       onChange(chips.slice(0, -1))
@@ -342,6 +357,7 @@ export function PromptRibbon({
             <button
               type="button"
               onClick={() => {
+                rawSnapshotRef.current.clear()
                 onChange([])
                 if (rawMode) setRawValue('')
               }}
@@ -390,6 +406,14 @@ export function PromptRibbon({
                   removeChip(idx)
                 }}
                 className={`group relative tok-pill ${COLOR_CLASS[tok] || 'tok-cyan'} inline-flex items-center gap-1 rounded px-2 py-1 text-xs`}
+                style={
+                  chip.muted
+                    ? {
+                        borderStyle: 'dashed',
+                        backgroundColor: 'color-mix(in srgb, var(--pill-color) 6%, transparent)',
+                      }
+                    : undefined
+                }
               >
                 {/* Mute / Unmute toggle */}
                 <button
@@ -418,8 +442,9 @@ export function PromptRibbon({
 
                 {/* Weight badge & stepper */}
                 <span
-                  className="inline-flex items-center rounded px-0.5 ml-0.5"
+                  className="inline-flex items-center rounded px-0.5 ml-0.5 transition-opacity"
                   style={{
+                    opacity: chip.muted ? 0.42 : 1,
                     backgroundColor: hasWeight
                       ? 'color-mix(in srgb, var(--pill-color) 24%, transparent)'
                       : 'transparent',
@@ -459,7 +484,7 @@ export function PromptRibbon({
                     e.preventDefault()
                     e.stopPropagation()
                   }}
-                  className="absolute bottom-full left-0 pb-1 z-30 opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto transition-opacity"
+                  className={`absolute bottom-full ${idx === chips.length - 1 && chips.length > 1 ? 'right-0' : 'left-0'} pb-1 z-30 opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto transition-opacity`}
                 >
                   <div
                     className="inline-flex items-center gap-0.5 rounded-md border px-1 py-0.5 shadow-lg whitespace-nowrap"

@@ -11,6 +11,8 @@ from .config import BUILTIN_DICT_DIR, DICT_DIR
 
 _LEADING_DIGITS_RE = re.compile(r"^\d+(?=(?:超高|高|低)分辨率)")
 _TRAILING_NSFW_MARKER_RE = re.compile(r"\|禁$")
+_ALIAS_SPLIT_RE = re.compile(r"[|、]+")
+_OUTER_PARENS_RE = re.compile(r"^[（(](.+)[）)]$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +33,7 @@ def _clean_zh(raw_zh: str) -> tuple[str, str, tuple[str, ...]]:
     if not text:
         return "", "", ()
     parts: list[str] = []
+    index_parts: list[str] = []
     for seg in text.split("|"):
         s = seg.strip()
         if not s or s == "禁":
@@ -38,12 +41,24 @@ def _clean_zh(raw_zh: str) -> tuple[str, str, tuple[str, ...]]:
         s = _LEADING_DIGITS_RE.sub("", s).strip()
         if s and s not in parts:
             parts.append(s)
+        for sub in _ALIAS_SPLIT_RE.split(s):
+            sub_clean = sub.strip()
+            if not sub_clean or sub_clean == "禁":
+                continue
+            low = sub_clean.lower()
+            if low not in index_parts:
+                index_parts.append(low)
+            m = _OUTER_PARENS_RE.match(sub_clean)
+            if m:
+                inner = m.group(1).strip().lower()
+                if inner and inner not in index_parts:
+                    index_parts.append(inner)
     if not parts:
         cleaned = _TRAILING_NSFW_MARKER_RE.sub("", text).strip()
         if not cleaned:
             return "", "", ()
         return cleaned, cleaned, (cleaned.lower(),)
-    return parts[0], "|".join(parts), tuple(p.lower() for p in parts)
+    return parts[0], "|".join(parts), tuple(index_parts)
 
 
 class TagDictionary:

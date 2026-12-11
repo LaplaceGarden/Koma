@@ -176,7 +176,7 @@ export function TagPalette({
           (tag.notes
             ? `${tag.text} (${tag.label_zh}) — ${tag.notes}`
             : `${tag.text} ${tag.label_zh ? `(${tag.label_zh})` : ''}`) +
-          (onDeleteTag ? ' | 右键直接删除' : '')
+          (onDeleteTag ? ' | 右键删除（需确认）' : '')
         }
       >
         <span

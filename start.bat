@@ -44,8 +44,22 @@ if not exist "frontend\dist\index.html" (
         exit /b 1
     )
     pushd frontend
-    if not exist "node_modules" call npm install
+    if not exist "node_modules" (
+        call npm install
+        if errorlevel 1 (
+            popd
+            echo [ERROR] npm install failed.
+            pause
+            exit /b 1
+        )
+    )
     call npm run build
+    if errorlevel 1 (
+        popd
+        echo [ERROR] Frontend build failed.
+        pause
+        exit /b 1
+    )
     popd
 )
 
