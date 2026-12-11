@@ -51,20 +51,39 @@ function applyPrefsToDocument(prefs: UserPreferences) {
   root.style.setProperty('--mono-scale', String(prefs.monoScale / 100))
 }
 
+function hasStoredLocalPrefs(): boolean {
+  try {
+    return Boolean(localStorage.getItem(STORAGE_KEY) || localStorage.getItem('koma-theme'))
+  } catch {
+    return false
+  }
+}
+
 export function usePreferences() {
+  const hadLocalOnMountRef = useRef<boolean | null>(null)
+  if (hadLocalOnMountRef.current === null) {
+    hadLocalOnMountRef.current = hasStoredLocalPrefs()
+  }
   const [prefs, setPrefs] = useState<UserPreferences>(loadLocalPrefs)
   const syncTimerRef = useRef<number | null>(null)
   const hydratedRef = useRef(false)
+  const skipNextSyncRef = useRef(false)
 
   // Apply to DOM & localStorage whenever prefs change
   useEffect(() => {
     applyPrefsToDocument(prefs)
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs))
-    } catch {
-      // ignore
+    if (hadLocalOnMountRef.current || hydratedRef.current) {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs))
+      } catch {
+        // ignore
+      }
     }
     if (!hydratedRef.current) return
+    if (skipNextSyncRef.current) {
+      skipNextSyncRef.current = false
+      return
+    }
     if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current)
     syncTimerRef.current = window.setTimeout(() => {
       api
@@ -82,10 +101,17 @@ export function usePreferences() {
     }, 350)
   }, [prefs])
 
-  // Globally disable browser native right-click context menu when enabled
+  // Globally disable browser native right-click context menu when enabled,
+  // while preserving native paste/copy/save on inputs, textareas, contenteditable, and images.
   useEffect(() => {
     if (!prefs.disableContextMenu) return
     const handleContextMenu = (e: MouseEvent) => {
+      if (
+        e.target instanceof Element &&
+        e.target.closest('input, textarea, [contenteditable="true"], [contenteditable=""], img')
+      ) {
+        return
+      }
       e.preventDefault()
     }
     window.addEventListener('contextmenu', handleContextMenu)
@@ -94,12 +120,13 @@ export function usePreferences() {
 
   // On initial mount, hydrate from SQLite settings if no local override existed
   useEffect(() => {
-    const hasLocal = Boolean(localStorage.getItem(STORAGE_KEY))
+    const hadLocal = Boolean(hadLocalOnMountRef.current)
     api
       .getSettings()
       .then((s) => {
-        if (!hasLocal && s.ui_theme) {
-          setPrefs({
+        if (!hadLocal && s.ui_theme) {
+          skipNextSyncRef.current = true
+          const hydrated: UserPreferences = {
             theme: (s.ui_theme as ThemeId) || DEFAULT_PREFS.theme,
             darkTheme: (s.ui_dark_theme as ThemeId) || DEFAULT_PREFS.darkTheme,
             lightTheme: (s.ui_light_theme as ThemeId) || DEFAULT_PREFS.lightTheme,
@@ -111,7 +138,13 @@ export function usePreferences() {
               s.ui_disable_context_menu !== undefined
                 ? s.ui_disable_context_menu !== 'false'
                 : DEFAULT_PREFS.disableContextMenu,
-          })
+          }
+          setPrefs(hydrated)
+          try {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(hydrated))
+          } catch {
+            // ignore
+          }
         }
       })
       .catch(() => {})

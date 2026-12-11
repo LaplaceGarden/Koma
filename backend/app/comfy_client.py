@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
+import ipaddress
 import json
 import os
 import re
@@ -318,14 +320,25 @@ def apply_workflow_bindings(
     return graph
 
 
+def _should_bypass_proxy(host: str) -> bool:
+    """Bypass system HTTP/HTTPS proxy (e.g. Clash) for loopback, LAN, Docker, and WSL2 hosts."""
+    h = host.strip().lower().strip("[]")
+    if not h or h in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or h.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        return ip.is_loopback or ip.is_private or ip.is_link_local
+    except ValueError:
+        return False
+
+
 class ComfyUIClient:
     """Lightweight async ComfyUI API client with Illustrious-XL, Anima, and Custom workflow builders."""
 
     def __init__(self, base_url: str) -> None:
         self.base_url = base_url.rstrip("/")
-        host = (urlparse(self.base_url).hostname or "").lower()
-        # Bypass system HTTP/HTTPS proxy (e.g. Clash) for local ComfyUI endpoints
-        self._trust_env = host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+        host = urlparse(self.base_url).hostname or ""
+        self._trust_env = not _should_bypass_proxy(host)
 
     def _client(self, timeout: float) -> httpx.AsyncClient:
         return httpx.AsyncClient(timeout=timeout, trust_env=self._trust_env)
@@ -578,7 +591,7 @@ class ComfyUIClient:
             import websockets
 
             ws_kwargs: dict[str, Any] = {"max_size": 2**22, "open_timeout": 5.0}
-            if not self._trust_env:
+            if not self._trust_env and "proxy" in inspect.signature(websockets.connect).parameters:
                 ws_kwargs["proxy"] = None
             async with websockets.connect(ws_url, **ws_kwargs) as ws:
                 prompt_id = await self._submit_prompt_http(workflow, client_id)

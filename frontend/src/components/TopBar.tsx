@@ -29,8 +29,6 @@ const NAV_ITEMS: Array<{ id: ActiveTab; label: string; icon: typeof Sparkle }> =
   { id: 'tags', label: 'Prompt 标签库', icon: Tag },
   { id: 'artifacts', label: '产物管理', icon: Images },
   { id: 'system', label: '引擎与存储', icon: HardDrives },
-  { id: 'settings', label: '用户设置', icon: GearSix },
-  { id: 'guide', label: '入门教程', icon: BookOpenText },
 ]
 
 export function TopBar({
@@ -231,6 +229,41 @@ export function TopBar({
           )}
           <span className="font-mono text-[12px]">{themeLabel}</span>
         </button>
+
+        {/* Compact Icon Buttons: User Guide & Settings */}
+        <div
+          className="flex items-center gap-1 pl-1 ml-0.5 border-l"
+          style={{ borderColor: 'var(--border)' }}
+        >
+          <button
+            type="button"
+            onClick={() => onSelectTab('guide')}
+            className="w-8 h-8 rounded-md flex items-center justify-center border transition-colors"
+            style={{
+              backgroundColor: activeTab === 'guide' ? 'var(--bg-surface)' : 'transparent',
+              borderColor: activeTab === 'guide' ? 'var(--border-strong)' : 'transparent',
+              color: activeTab === 'guide' ? 'var(--tok-cyan)' : 'var(--text-secondary)',
+            }}
+            title="入门教程"
+            aria-label="入门教程"
+          >
+            <BookOpenText size={17} weight={activeTab === 'guide' ? 'duotone' : 'regular'} />
+          </button>
+          <button
+            type="button"
+            onClick={() => onSelectTab('settings')}
+            className="w-8 h-8 rounded-md flex items-center justify-center border transition-colors"
+            style={{
+              backgroundColor: activeTab === 'settings' ? 'var(--bg-surface)' : 'transparent',
+              borderColor: activeTab === 'settings' ? 'var(--border-strong)' : 'transparent',
+              color: activeTab === 'settings' ? 'var(--tok-green)' : 'var(--text-secondary)',
+            }}
+            title="用户设置"
+            aria-label="用户设置"
+          >
+            <GearSix size={17} weight={activeTab === 'settings' ? 'duotone' : 'regular'} />
+          </button>
+        </div>
       </div>
     </header>
   )

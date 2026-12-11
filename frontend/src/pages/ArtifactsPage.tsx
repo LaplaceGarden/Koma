@@ -88,6 +88,10 @@ export function ArtifactsPage({
     }
   }, [])
 
+  const loadReqIdRef = useRef(0)
+  const itemsRef = useRef<Artifact[]>([])
+  itemsRef.current = items
+
   // Apply in-place artifact edits from Lightbox without resetting pagination scroll!
   useEffect(() => {
     if (!updatedArtifact) return
@@ -96,19 +100,22 @@ export function ArtifactsPage({
       (selectedAlbumId !== null && updatedArtifact.album_id !== selectedAlbumId) ||
       (minRating > 0 && updatedArtifact.rating < minRating)
 
-    setItems((prev) => {
-      const existed = prev.some((x) => x.id === updatedArtifact.id)
-      if (!existed) return prev
-      if (shouldRemove) {
-        setTotal((t) => Math.max(0, t - 1))
-        return prev.filter((x) => x.id !== updatedArtifact.id)
-      }
-      return prev.map((x) => (x.id === updatedArtifact.id ? { ...x, ...updatedArtifact } : x))
-    })
+    const existed = itemsRef.current.some((x) => x.id === updatedArtifact.id)
+    if (!existed) return
+
+    if (shouldRemove) {
+      setItems((prev) => prev.filter((x) => x.id !== updatedArtifact.id))
+      setTotal((t) => Math.max(0, t - 1))
+    } else {
+      setItems((prev) =>
+        prev.map((x) => (x.id === updatedArtifact.id ? { ...x, ...updatedArtifact } : x)),
+      )
+    }
   }, [updatedArtifact, viewMode, selectedAlbumId, minRating])
 
   const loadArtifacts = useCallback(
     async (targetPage: number, append = false) => {
+      const reqId = ++loadReqIdRef.current
       setLoading(true)
       try {
         const res = await api.getArtifacts({
@@ -124,6 +131,7 @@ export function ArtifactsPage({
           ext: extFilter,
           sort,
         })
+        if (loadReqIdRef.current !== reqId) return
         setItems((prev) => (append ? [...prev, ...res.items] : res.items))
         setTotal(res.total)
         setTrashCount(res.trash_count)
@@ -131,9 +139,12 @@ export function ArtifactsPage({
         setPage(res.page)
         setModels(res.facets.models)
       } catch (err) {
+        if (loadReqIdRef.current !== reqId) return
         onNotify((err as Error).message, 'error')
       } finally {
-        setLoading(false)
+        if (loadReqIdRef.current === reqId) {
+          setLoading(false)
+        }
       }
     },
     [debouncedSearch, viewMode, selectedAlbumId, selectedFolderId, modelFilter, minRating, extFilter, sort, onNotify],

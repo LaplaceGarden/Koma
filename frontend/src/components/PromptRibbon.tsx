@@ -63,6 +63,7 @@ export function PromptRibbon({
   const [activeSugIdx, setActiveSugIdx] = useState(-1)
   const [dropdownOpen, setDropdownOpen] = useState(false)
   const searchReqRef = useRef(0)
+  const rawSnapshotRef = useRef<Map<string, PromptTagChip>>(new Map())
 
   const isControlledRaw = onRawOverrideChange !== undefined
   const activeRaw = isControlledRaw ? (rawOverride ?? null) : internalRaw
@@ -85,30 +86,43 @@ export function PromptRibbon({
     }
     const reqId = ++searchReqRef.current
     const qLower = q.toLowerCase()
-    // Collect immediate matches from user's own curated tag library first
-    const localHits: DictSuggestion[] = []
+    const qSpace = qLower.replace(/_/g, ' ')
+
+    const scoreMatch = (tagLower: string, zhLower: string, isLocal: boolean): number => {
+      if (tagLower === qSpace || (zhLower && zhLower === qLower)) return isLocal ? 0 : 1
+      if (tagLower.startsWith(qSpace) || (zhLower && zhLower.startsWith(qLower))) return isLocal ? 2 : 3
+      return isLocal ? 4 : 5
+    }
+
+    // Collect immediate matches from user's own curated tag library (strictly matching current polarity)
+    const localHits: Array<DictSuggestion & { _score: number }> = []
     const localSeen = new Set<string>()
     for (const tag of tagLookup.values()) {
+      if (tag.polarity !== polarity) continue
       const k = tag.text.toLowerCase()
       if (localSeen.has(k)) continue
-      if (
-        k.includes(qLower) ||
-        (tag.label_zh && tag.label_zh.toLowerCase().includes(qLower))
-      ) {
+      const zhLower = (tag.label_zh || '').toLowerCase()
+      if (k.includes(qSpace) || (zhLower && zhLower.includes(qLower))) {
         localSeen.add(k)
         localHits.push({
           tag: tag.text,
           zh: tag.label_zh || '',
           zh_all: tag.label_zh || '',
           rank: -1,
+          _score: scoreMatch(k, zhLower, true),
         })
       }
-      if (localHits.length >= 6) break
     }
-    if (localHits.length > 0) {
-      setSuggestions(localHits)
+    localHits.sort((a, b) => a._score - b._score || a.tag.length - b.tag.length)
+    const topLocal = localHits.slice(0, 6)
+    if (topLocal.length > 0) {
+      setSuggestions(topLocal)
       setActiveSugIdx(0)
       setDropdownOpen(true)
+    } else {
+      setSuggestions([])
+      setActiveSugIdx(-1)
+      setDropdownOpen(false)
     }
 
     const timer = window.setTimeout(() => {
@@ -116,26 +130,33 @@ export function PromptRibbon({
         .searchTagDict(q, 12)
         .then((res) => {
           if (searchReqRef.current !== reqId) return
-          const merged = [...localHits]
+          const merged: Array<DictSuggestion & { _score: number }> = [...topLocal]
+          const seen = new Set(topLocal.map((item) => item.tag.toLowerCase()))
           for (const item of res) {
-            if (!localSeen.has(item.tag.toLowerCase())) {
-              merged.push(item)
-              localSeen.add(item.tag.toLowerCase())
+            const k = item.tag.toLowerCase()
+            if (!seen.has(k)) {
+              seen.add(k)
+              merged.push({
+                ...item,
+                _score: scoreMatch(k, (item.zh || '').toLowerCase(), false),
+              })
             }
-            if (merged.length >= 12) break
           }
-          setSuggestions(merged)
-          setActiveSugIdx(merged.length > 0 ? 0 : -1)
-          setDropdownOpen(merged.length > 0)
+          merged.sort((a, b) => a._score - b._score || a.rank - b.rank)
+          const finalList = merged.slice(0, 12)
+          setSuggestions(finalList)
+          setActiveSugIdx(finalList.length > 0 ? 0 : -1)
+          setDropdownOpen(finalList.length > 0)
         })
         .catch(() => {
           if (searchReqRef.current !== reqId) return
-          setSuggestions(localHits)
-          setDropdownOpen(localHits.length > 0)
+          setSuggestions(topLocal)
+          setActiveSugIdx(topLocal.length > 0 ? 0 : -1)
+          setDropdownOpen(topLocal.length > 0)
         })
     }, 90)
     return () => window.clearTimeout(timer)
-  }, [inputValue, tagLookup])
+  }, [inputValue, tagLookup, polarity])
 
   const insertSuggestion = (sug: DictSuggestion) => {
     const existingKeys = new Set(chips.map((c) => c.text.toLowerCase()))
@@ -179,6 +200,9 @@ export function PromptRibbon({
   }
 
   const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    // Ignore IME composition keys (e.g. Pinyin candidate selection with Enter / Arrow / Escape)
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return
+
     if (dropdownOpen && suggestions.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault()
@@ -238,10 +262,27 @@ export function PromptRibbon({
 
   const toggleRawMode = () => {
     if (!rawMode) {
+      const snap = new Map<string, PromptTagChip>()
+      for (const c of chips) snap.set(c.text.toLowerCase(), c)
+      rawSnapshotRef.current = snap
       setRawValue(composePromptString(chips))
     } else {
-      const parsed = parseRawPromptToChips(activeRaw || '', tagLookup, polarity)
-      onChange(parsed)
+      const parsed = parseRawPromptToChips(activeRaw || '', tagLookup, polarity).map((item) => {
+        const prev = rawSnapshotRef.current.get(item.text.toLowerCase())
+        return prev
+          ? {
+              ...item,
+              label_zh: item.label_zh || prev.label_zh,
+              color_token: item.color_token || prev.color_token,
+            }
+          : item
+      })
+      // Preserve previously muted chips so round-tripping raw mode doesn't silently delete them
+      const parsedKeys = new Set(parsed.map((c) => c.text.toLowerCase()))
+      const mutedPreserved = Array.from(rawSnapshotRef.current.values()).filter(
+        (c) => c.muted && !parsedKeys.has(c.text.toLowerCase()),
+      )
+      onChange([...parsed, ...mutedPreserved])
       setRawValue(null)
     }
   }
@@ -348,16 +389,14 @@ export function PromptRibbon({
                   e.preventDefault()
                   removeChip(idx)
                 }}
-                className={`group tok-pill ${COLOR_CLASS[tok] || 'tok-cyan'} inline-flex items-center gap-1 rounded px-2 py-1 text-xs transition-opacity`}
-                style={{
-                  opacity: chip.muted ? 0.42 : 1,
-                }}
+                className={`group relative tok-pill ${COLOR_CLASS[tok] || 'tok-cyan'} inline-flex items-center gap-1 rounded px-2 py-1 text-xs`}
               >
                 {/* Mute / Unmute toggle */}
                 <button
                   type="button"
                   onClick={() => toggleMute(idx)}
-                  className="inline-flex items-center gap-1 text-left focus:outline-none"
+                  className="inline-flex items-center gap-1 text-left focus:outline-none transition-opacity"
+                  style={{ opacity: chip.muted ? 0.42 : 1 }}
                   title={
                     chip.muted
                       ? '左键重新启用 · 右键直接移除'
@@ -414,48 +453,65 @@ export function PromptRibbon({
                   </button>
                 </span>
 
-                {/* Compact hover utilities: reorder, save if not in library, remove */}
-                <span className="hidden group-hover:inline-flex items-center gap-0.5 ml-0.5">
-                  {idx > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => moveChip(idx, -1)}
-                      className="p-0.5 opacity-70 hover:opacity-100"
-                      title="左移"
-                    >
-                      <ArrowLeft size={10} />
-                    </button>
-                  )}
-                  {idx < chips.length - 1 && (
-                    <button
-                      type="button"
-                      onClick={() => moveChip(idx, 1)}
-                      className="p-0.5 opacity-70 hover:opacity-100"
-                      title="右移"
-                    >
-                      <ArrowRight size={10} />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => toggleMute(idx)}
-                    className="p-0.5 opacity-70 hover:opacity-100"
-                    title={chip.muted ? '启用' : '静音'}
+                {/* Floating hover utilities above chip: zero width change, never triggers flex-wrap flicker */}
+                <div
+                  onContextMenu={(e) => {
+                    e.preventDefault()
+                    e.stopPropagation()
+                  }}
+                  className="absolute bottom-full left-0 pb-1 z-30 opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto transition-opacity"
+                >
+                  <div
+                    className="inline-flex items-center gap-0.5 rounded-md border px-1 py-0.5 shadow-lg whitespace-nowrap"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      borderColor: 'var(--border-strong)',
+                    }}
                   >
-                    {chip.muted ? <Eye size={10} /> : <EyeSlash size={10} />}
-                  </button>
-                  {!libMatch && onSaveTagToLibrary && (
+                    {idx > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => moveChip(idx, -1)}
+                        className="p-0.5 rounded hover:bg-[var(--bg-surface-hover)] opacity-80 hover:opacity-100"
+                        style={{ color: 'var(--text-primary)' }}
+                        title="左移"
+                      >
+                        <ArrowLeft size={11} />
+                      </button>
+                    )}
+                    {idx < chips.length - 1 && (
+                      <button
+                        type="button"
+                        onClick={() => moveChip(idx, 1)}
+                        className="p-0.5 rounded hover:bg-[var(--bg-surface-hover)] opacity-80 hover:opacity-100"
+                        style={{ color: 'var(--text-primary)' }}
+                        title="右移"
+                      >
+                        <ArrowRight size={11} />
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={() => onSaveTagToLibrary(chip.text, polarity)}
-                      className="px-1 rounded text-[10px] font-medium"
-                      style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--tok-green)' }}
-                      title="将该新标签收录到标签库"
+                      onClick={() => toggleMute(idx)}
+                      className="p-0.5 rounded hover:bg-[var(--bg-surface-hover)] opacity-80 hover:opacity-100"
+                      style={{ color: 'var(--text-primary)' }}
+                      title={chip.muted ? '启用' : '静音'}
                     >
-                      入库
+                      {chip.muted ? <Eye size={11} /> : <EyeSlash size={11} />}
                     </button>
-                  )}
-                </span>
+                    {!libMatch && onSaveTagToLibrary && (
+                      <button
+                        type="button"
+                        onClick={() => onSaveTagToLibrary(chip.text, polarity)}
+                        className="px-1.5 py-0.5 rounded text-[10px] font-medium hover:bg-[var(--bg-surface-hover)]"
+                        style={{ color: 'var(--tok-green)' }}
+                        title="将该新标签收录到标签库"
+                      >
+                        入库
+                      </button>
+                    )}
+                  </div>
+                </div>
 
                 <button
                   type="button"
@@ -481,7 +537,6 @@ export function PromptRibbon({
             }}
             onBlur={() => {
               setDropdownOpen(false)
-              addFromInput()
             }}
             placeholder={placeholder || '输入英文或中文搜词（如 逆光 / backli），回车添加...'}
             className="flex-1 min-w-[150px] bg-transparent border-0 outline-none text-xs font-mono px-1.5 py-0.5"
@@ -489,6 +544,7 @@ export function PromptRibbon({
           />
           {dropdownOpen && suggestions.length > 0 && (
             <div
+              onMouseDown={(e) => e.preventDefault()}
               className="absolute left-0 right-0 top-full mt-1.5 z-50 max-h-64 overflow-y-auto rounded-md border shadow-xl py-1"
               style={{
                 backgroundColor: 'var(--bg-surface)',

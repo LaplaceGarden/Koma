@@ -599,9 +599,11 @@ export function TagsPage({
                     key={t.id}
                     onContextMenu={(e) => {
                       e.preventDefault()
-                      deleteTagItem(t)
+                      if (window.confirm(`确定从标签库中永久删除标签「${t.text}」吗？`)) {
+                        deleteTagItem(t)
+                      }
                     }}
-                    title="右键直接删除该标签"
+                    title="右键删除该标签（需确认）"
                     className={`rounded-lg border p-3 flex flex-col justify-between gap-2 transition-colors ${
                       isChecked ? 'tok-pill ' + (COLOR_CLASS[t.color_token] || 'tok-cyan') : ''
                     }`}
@@ -837,7 +839,14 @@ export function TagsPage({
                 <label className="block text-xs font-medium mb-1">所属分类</label>
                 <select
                   value={tagCatId}
-                  onChange={(e) => setTagCatId(Number(e.target.value))}
+                  onChange={(e) => {
+                    const nextId = Number(e.target.value)
+                    setTagCatId(nextId)
+                    const cat = categories.find((c) => c.id === nextId)
+                    if (cat && (cat.slug === 'negative' || cat.name.includes('负向'))) {
+                      setTagPolarity('negative')
+                    }
+                  }}
                   className="input-control w-full px-2 py-1.5 text-xs"
                 >
                   {categories.map((c) => (

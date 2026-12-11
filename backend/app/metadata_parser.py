@@ -288,13 +288,18 @@ def _extract_a1111_parameters(param_str: str) -> dict[str, Any]:
     else:
         out["prompt"] = body.strip()
 
-    # Extract inline <lora:name:weight> tags
-    for m in re.finditer(r"<lora:([^:>]+):([0-9.+-]+)>", out["prompt"]):
+    # Extract inline <lora:name:weight> tags and strip them from prompt text so ComfyUI CLIP won't receive raw A1111 syntax
+    lora_re = re.compile(r"<lora:([^:>]+):([0-9.+-]+)>")
+    for m in lora_re.finditer(out["prompt"]):
         try:
             w = float(m.group(2))
         except ValueError:
             w = 1.0
         out["loras"].append({"name": m.group(1), "strength_model": w, "strength_clip": w})
+    if out["loras"]:
+        cleaned = lora_re.sub("", out["prompt"])
+        cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned).strip(" ,\n\t")
+        out["prompt"] = cleaned
 
     if param_line:
         for m in _A1111_KV_RE.finditer(param_line):

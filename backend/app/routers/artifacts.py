@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse
 from ..config import DEFAULT_OUTPUT_DIR, IMAGE_EXTENSIONS, ensure_dirs
 from ..db import db_session, utc_now
 from ..metadata_parser import parse_weighted_prompt_tags
+from ..tag_dict import tag_dictionary
 from ..schemas import AlbumCreate, ArtifactUpdate, BatchArtifactAction, ExtractTagsRequest
 from ..storage_service import convert_artifact_to_webp, get_or_create_thumbnail, index_single_file
 
@@ -468,13 +469,14 @@ def extract_tags_from_artifact(artifact_id: int, payload: ExtractTagsRequest) ->
             if exists:
                 skipped += 1
                 continue
+            auto_zh = tag_dictionary.lookup(item["text"])
             conn.execute(
                 """
                 INSERT INTO prompt_tags
                 (category_id, text, label_zh, polarity, default_weight, model_hint, notes, is_favorite, use_count, created_at, updated_at)
-                VALUES (?, ?, '', ?, ?, ?, '从产物元数据提取', 0, 0, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, '从产物元数据提取', 0, 0, ?, ?)
                 """,
-                (payload.category_id, item["text"], payload.polarity, item["weight"], payload.model_hint, now, now),
+                (payload.category_id, item["text"], auto_zh, payload.polarity, item["weight"], payload.model_hint, now, now),
             )
             created += 1
         return {"created": created, "skipped": skipped, "total_parsed": len(parsed)}

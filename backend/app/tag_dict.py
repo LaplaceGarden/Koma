@@ -15,20 +15,21 @@ _TRAILING_NSFW_MARKER_RE = re.compile(r"\|禁$")
 
 @dataclass(frozen=True, slots=True)
 class DictEntry:
-    tag: str          # Display tag with spaces (e.g. "long hair")
-    tag_lower: str    # Lowercased space form
-    raw_lower: str    # Lowercased underscore form (e.g. "long_hair")
-    zh: str           # Concise primary Chinese label (e.g. "长发")
-    zh_all: str       # Cleaned full Chinese aliases for search (e.g. "长发|齐腰")
-    zh_lower: str     # Lowercased zh_all for search
-    rank: int         # Popularity rank (0 = most frequent)
+    tag: str                          # Display tag with spaces (e.g. "long hair")
+    tag_lower: str                    # Lowercased space form
+    raw_lower: str                    # Lowercased underscore form (e.g. "long_hair")
+    zh: str                           # Concise primary Chinese label (may be "" for EN-only tags)
+    zh_all: str                       # Cleaned full Chinese aliases (e.g. "长发|齐腰")
+    zh_lower: str                     # Lowercased zh_all for substring search
+    zh_parts_lower: tuple[str, ...]   # Lowercased individual alias segments for exact/prefix search
+    rank: int                         # Popularity rank (0 = most frequent)
 
 
-def _clean_zh(raw_zh: str) -> tuple[str, str]:
-    """Return (primary_concise_zh, cleaned_full_zh)."""
+def _clean_zh(raw_zh: str) -> tuple[str, str, tuple[str, ...]]:
+    """Return (primary_concise_zh, cleaned_full_zh, lowercased_parts)."""
     text = raw_zh.strip()
     if not text:
-        return "", ""
+        return "", "", ()
     parts: list[str] = []
     for seg in text.split("|"):
         s = seg.strip()
@@ -39,26 +40,28 @@ def _clean_zh(raw_zh: str) -> tuple[str, str]:
             parts.append(s)
     if not parts:
         cleaned = _TRAILING_NSFW_MARKER_RE.sub("", text).strip()
-        return cleaned, cleaned
-    return parts[0], "|".join(parts)
+        if not cleaned:
+            return "", "", ()
+        return cleaned, cleaned, (cleaned.lower(),)
+    return parts[0], "|".join(parts), tuple(p.lower() for p in parts)
 
 
 class TagDictionary:
     """
     100% offline local Danbooru EN <-> ZH tag dictionary.
-    Loads CSV files placed under `data/dict/` (gitignored).
+    Loads user override CSVs (`data/dict/`) first, then built-in CSVs (`backend/app/assets/dict/`).
     Supports:
-      - 2-column CSV: tag,zh_translation
+      - 2-column CSV: tag,zh_translation (empty zh is retained for English autocomplete)
       - 4-column CSV: tag,category,post_count,zh_or_aliases
     """
 
     def __init__(self, dict_dirs: list[Path] | None = None) -> None:
-        # Load user override CSVs (data/dict) first, then built-in dictionary (backend/app/assets/dict)
         self.dict_dirs = dict_dirs or [DICT_DIR, BUILTIN_DICT_DIR]
         self._lock = threading.RLock()
         self._loaded = False
         self._entries: list[DictEntry] = []
         self._by_key: dict[str, DictEntry] = {}
+        self._by_zh_exact: dict[str, list[DictEntry]] = {}
         self._files: list[str] = []
 
     def _ensure_loaded(self) -> None:
@@ -78,6 +81,7 @@ class TagDictionary:
     def _load_unlocked(self) -> None:
         entries: list[DictEntry] = []
         by_key: dict[str, DictEntry] = {}
+        by_zh_exact: dict[str, list[DictEntry]] = {}
         loaded_files: list[str] = []
 
         rank = 0
@@ -91,24 +95,24 @@ class TagDictionary:
                         reader = csv.reader(f)
                         file_added = 0
                         for row in reader:
-                            if len(row) < 2:
+                            if not row:
                                 continue
                             raw_tag = row[0].strip()
                             if not raw_tag or raw_tag.startswith("#"):
                                 continue
-                            # Support 2-col (tag, zh) and 4-col (tag, cat, count, zh)
+                            # Support 1-col (EN-only), 2-col (tag, zh), and 4-col (tag, cat, count, zh)
                             if len(row) >= 4 and row[1].strip().isdigit() and row[2].strip().isdigit():
                                 raw_zh = row[3].strip()
-                            else:
+                            elif len(row) >= 2:
                                 raw_zh = row[1].strip()
-                            primary_zh, all_zh = _clean_zh(raw_zh)
-                            if not primary_zh:
-                                continue
+                            else:
+                                raw_zh = ""
 
+                            primary_zh, all_zh, parts_lower = _clean_zh(raw_zh)
                             display_tag = raw_tag.replace("_", " ").strip()
                             tag_lower = display_tag.lower()
                             raw_lower = raw_tag.lower()
-                            if tag_lower in by_key:
+                            if not tag_lower or tag_lower in by_key:
                                 continue
 
                             entry = DictEntry(
@@ -118,12 +122,19 @@ class TagDictionary:
                                 zh=primary_zh,
                                 zh_all=all_zh,
                                 zh_lower=all_zh.lower(),
+                                zh_parts_lower=parts_lower,
                                 rank=rank,
                             )
                             entries.append(entry)
                             by_key[tag_lower] = entry
                             if raw_lower != tag_lower:
                                 by_key[raw_lower] = entry
+                            for part in parts_lower:
+                                bucket = by_zh_exact.get(part)
+                                if bucket is None:
+                                    by_zh_exact[part] = [entry]
+                                elif len(bucket) < 16:
+                                    bucket.append(entry)
                             rank += 1
                             file_added += 1
                         if file_added > 0:
@@ -133,6 +144,7 @@ class TagDictionary:
 
         self._entries = entries
         self._by_key = by_key
+        self._by_zh_exact = by_zh_exact
         self._files = loaded_files
         self._loaded = True
 
@@ -171,7 +183,7 @@ class TagDictionary:
     def search(self, query: str, limit: int = 15) -> list[dict[str, Any]]:
         """
         Fast offline bidirectional search (English or Chinese).
-        Ranked by: exact match -> prefix match -> substring match, tie-broken by Danbooru popularity.
+        Ranked by: O(1) exact match -> prefix match -> substring match, tie-broken by Danbooru popularity.
         """
         self._ensure_loaded()
         q = query.strip().lower()
@@ -184,28 +196,48 @@ class TagDictionary:
         is_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in q)
 
         exact: list[DictEntry] = []
+        seen_tags: set[str] = set()
+
+        # 1. O(1) exact matches first so low-frequency exact hits are never missed
+        if is_cjk:
+            for e in self._by_zh_exact.get(q, ()):
+                if e.tag_lower not in seen_tags:
+                    seen_tags.add(e.tag_lower)
+                    exact.append(e)
+        else:
+            for key in (q_space, q_under):
+                e = self._by_key.get(key)
+                if e and e.tag_lower not in seen_tags:
+                    seen_tags.add(e.tag_lower)
+                    exact.append(e)
+            for e in self._by_zh_exact.get(q, ()):
+                if e.tag_lower not in seen_tags:
+                    seen_tags.add(e.tag_lower)
+                    exact.append(e)
+
         prefix: list[DictEntry] = []
         contains: list[DictEntry] = []
 
-        # Since _entries is already sorted by frequency rank, collecting in order keeps popularity ranking!
+        # 2. Scan frequency-ordered entries for prefix & substring matches
         for e in self._entries:
+            if e.tag_lower in seen_tags:
+                continue
             if is_cjk:
-                if e.zh == q or q in e.zh_all.split("|"):
-                    exact.append(e)
-                elif e.zh.startswith(q):
+                if not e.zh_lower:
+                    continue
+                if any(part.startswith(q) for part in e.zh_parts_lower):
                     prefix.append(e)
                 elif q in e.zh_lower:
                     contains.append(e)
             else:
-                if e.tag_lower == q_space or e.raw_lower == q_under:
-                    exact.append(e)
-                elif e.tag_lower.startswith(q_space) or e.raw_lower.startswith(q_under):
+                if e.tag_lower.startswith(q_space) or e.raw_lower.startswith(q_under):
                     prefix.append(e)
-                elif q_space in e.tag_lower or q in e.zh_lower:
+                elif q_space in e.tag_lower or (e.zh_lower and q in e.zh_lower):
                     contains.append(e)
 
-            # Early exit once we have plenty of high-frequency prefix + exact hits
-            if len(exact) + len(prefix) >= cap * 2 and len(contains) >= cap:
+            # Safe early exit: exact matches were already collected in O(1),
+            # so once prefix alone fills the remaining cap, no lower-frequency item can rank higher.
+            if len(exact) + len(prefix) >= cap:
                 break
 
         merged = (exact + prefix + contains)[:cap]

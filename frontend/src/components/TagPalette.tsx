@@ -161,7 +161,9 @@ export function TagPalette({
         onContextMenu={(e) => {
           if (!onDeleteTag) return
           e.preventDefault()
-          onDeleteTag(tag)
+          if (window.confirm(`确定从标签库中永久删除标签「${tag.text}」吗？`)) {
+            onDeleteTag(tag)
+          }
         }}
         className={`tok-pill ${COLOR_CLASS[tag.color_token] || 'tok-cyan'} inline-flex items-center gap-1.5 px-2 py-1 rounded text-xs text-left transition-all`}
         style={{

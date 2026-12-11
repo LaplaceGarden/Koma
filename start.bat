@@ -4,12 +4,8 @@ setlocal EnableDelayedExpansion
 
 cd /d "%~dp0"
 
-echo.
-echo ========================================================
-echo   Koma — Local AI Image Workbench (Windows Launcher)
-echo   Zero VRAM overhead ^| Zero-copy disk indexing
-echo ========================================================
-echo.
+set "CONSOLE_MODE=0"
+if /i "%~1"=="--console" set "CONSOLE_MODE=1"
 
 where python >nul 2>nul
 if errorlevel 1 (
@@ -28,10 +24,9 @@ if not exist ".venv\Scripts\python.exe" (
     )
 )
 
-echo [2/3] Checking minimal backend dependencies...
-.venv\Scripts\python.exe -c "import fastapi, uvicorn, PIL, httpx, websockets" >nul 2>nul
+.venv\Scripts\python.exe -c "import fastapi, uvicorn, PIL, httpx, websockets, pystray" >nul 2>nul
 if errorlevel 1 (
-    echo Installing Python dependencies ^(~25MB, no PyTorch/CUDA^)...
+    echo [2/3] Installing minimal backend dependencies...
     .venv\Scripts\pip.exe install -r backend\requirements.txt
     if errorlevel 1 (
         echo [ERROR] Failed to install backend requirements.
@@ -54,6 +49,15 @@ if not exist "frontend\dist\index.html" (
     popd
 )
 
+:: Default: launch silently into Windows system tray (no lingering cmd window)
+if "%CONSOLE_MODE%"=="0" (
+    if exist ".venv\Scripts\pythonw.exe" (
+        start "" ".venv\Scripts\pythonw.exe" backend\tray.py --host 127.0.0.1 --open
+        exit /b 0
+    )
+)
+
+:: Console mode (or fallback when pythonw.exe is unavailable)
 if not defined KOMA_PORT (
     for /f "usebackq delims=" %%P in (`".venv\Scripts\python.exe" backend\server.py --host 127.0.0.1 --find-port`) do set "KOMA_PORT=%%P"
     if not defined KOMA_PORT (
@@ -67,10 +71,8 @@ if not defined KOMA_PORT (
     )
 )
 
-echo [3/3] Starting Koma Workbench on http://127.0.0.1:%KOMA_PORT% ...
-echo       Tip: Keep this window open while using Koma. Press Ctrl+C to stop.
-echo.
-.venv\Scripts\python.exe backend\server.py --host 127.0.0.1 --open
-set "KOMA_EXIT_CODE=%errorlevel%"
+echo [Koma] Starting in console mode on http://127.0.0.1:!KOMA_PORT! ...
+.venv\Scripts\python.exe backend\server.py --host 127.0.0.1 --port !KOMA_PORT! --open
+set "KOMA_EXIT_CODE=!errorlevel!"
 pause
-exit /b %KOMA_EXIT_CODE%
+exit /b !KOMA_EXIT_CODE!

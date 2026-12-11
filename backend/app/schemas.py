@@ -112,7 +112,7 @@ class GenerateRequest(BaseModel):
     raw_positive_override: Optional[str] = None
     raw_negative_override: Optional[str] = None
     steps: int = Field(default=28, ge=1, le=150)
-    cfg: float = Field(default=6.0, ge=1.0, le=30.0)
+    cfg: float = Field(default=6.0, ge=0.0, le=30.0)
     width: int = Field(default=832, ge=256, le=2048)
     height: int = Field(default=1216, ge=256, le=2048)
     sampler: str = "euler_ancestral"

@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import {
   ArrowCounterClockwise,
   Check,
@@ -34,6 +35,21 @@ const FONT_SIZE_PRESETS = [
   { size: 18, label: '18px 超大' },
 ]
 
+type SettingsSectionId = 'appearance' | 'typography' | 'interaction' | 'workflow'
+
+const SETTINGS_SECTIONS: Array<{
+  id: SettingsSectionId
+  label: string
+  hint: string
+  icon: typeof Palette
+  color: string
+}> = [
+  { id: 'appearance', label: '配色方案', hint: '13 套深/浅主题', icon: Palette, color: 'var(--tok-pink)' },
+  { id: 'typography', label: '字体与字号', hint: '字号、等宽与字体族', icon: TextAa, color: 'var(--tok-cyan)' },
+  { id: 'interaction', label: '交互与操作', hint: '右键菜单与习惯', icon: Sliders, color: 'var(--tok-orange)' },
+  { id: 'workflow', label: 'ComfyUI 指南', hint: '工作流接入技巧', icon: FlowArrow, color: 'var(--tok-green)' },
+]
+
 export function SettingsPage({
   prefs,
   onUpdatePrefs,
@@ -41,6 +57,7 @@ export function SettingsPage({
   onJumpTab,
   onNotify,
 }: SettingsPageProps) {
+  const [activeSection, setActiveSection] = useState<SettingsSectionId>('appearance')
   const darkThemes = THEME_PRESETS.filter((t) => t.mode === 'dark')
   const lightThemes = THEME_PRESETS.filter((t) => t.mode === 'light')
   const activeMeta = getThemeMeta(prefs.theme)
@@ -48,98 +65,138 @@ export function SettingsPage({
   const lightMeta = getThemeMeta(prefs.lightTheme)
 
   return (
-    <div className="h-full overflow-y-auto p-4">
-      <div className="max-w-[1220px] mx-auto space-y-5 pb-8">
-        {/* Header + Live Preview Card */}
-        <div className="surface-card p-4 space-y-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h1 className="text-base font-bold m-0 flex items-center gap-2">
-                <Sliders size={18} style={{ color: 'var(--tok-cyan)' }} />
-                <span>用户设置 · 外观配色与字体排版</span>
-              </h1>
-              <p className="text-xs m-0 mt-1" style={{ color: 'var(--text-muted)' }}>
-                所有改动即时生效并自动保存到本地与 SQLite；深浅色配对会自动绑定到顶栏的一键切换按钮。
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                onResetPrefs()
-                onNotify('已恢复默认外观设置（Monokai + Koma 默认字体 + 14px）', 'info')
-              }}
-              className="btn-secondary px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
-            >
-              <ArrowCounterClockwise size={14} />
-              <span>恢复默认</span>
-            </button>
+    <div className="h-full overflow-hidden flex flex-col md:flex-row">
+      {/* Left Settings Index Sidebar */}
+      <aside
+        className="w-full md:w-56 shrink-0 border-b md:border-b-0 md:border-r p-3 flex flex-col justify-between gap-3 overflow-y-auto"
+        style={{
+          backgroundColor: 'var(--bg-sidebar)',
+          borderColor: 'var(--border)',
+        }}
+      >
+        <div className="space-y-3">
+          <div className="px-2 pt-1">
+            <h1 className="text-sm font-bold m-0 flex items-center gap-2" style={{ color: 'var(--text-primary)' }}>
+              <Sliders size={16} style={{ color: 'var(--tok-cyan)' }} />
+              <span>用户设置</span>
+            </h1>
+            <p className="text-[11px] m-0 mt-1" style={{ color: 'var(--text-muted)' }}>
+              修改即时生效并自动保存
+            </p>
           </div>
 
-          {/* Live Specimen Preview */}
-          <div
-            className="rounded-lg border p-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3"
-            style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border)' }}
-          >
-            <div className="space-y-2 min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-sm font-semibold">实时渲染预览</span>
-                <span className="tok-pill tok-cyan px-2 py-0.5 rounded font-mono mono-scaled text-[11px]">
-                  {activeMeta.name}
-                </span>
-                <span className="font-mono mono-scaled text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  字号 {prefs.fontSize}px · 等宽 {prefs.monoScale}%
-                </span>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="tok-pill tok-green px-2 py-0.5 rounded text-xs inline-flex items-center gap-1">
-                  <span className="font-mono mono-scaled font-medium">masterpiece</span>
-                  <span style={{ color: 'var(--text-muted)' }}>杰作</span>
-                </span>
-                <span className="tok-pill tok-cyan px-2 py-0.5 rounded text-xs inline-flex items-center gap-1">
-                  <span className="font-mono mono-scaled font-medium">1girl</span>
-                  <span style={{ color: 'var(--text-muted)' }}>1位女孩</span>
-                </span>
-                <span className="tok-pill tok-yellow px-2 py-0.5 rounded text-xs inline-flex items-center gap-1">
-                  <span className="font-mono mono-scaled font-medium">silver hair</span>
-                  <span className="font-mono mono-scaled font-semibold" style={{ color: 'var(--tok-yellow)' }}>
-                    1.2
-                  </span>
-                </span>
-                <span className="tok-pill tok-purple px-2 py-0.5 rounded text-xs inline-flex items-center gap-1">
-                  <span className="font-mono mono-scaled font-medium">cherry blossoms</span>
-                  <span style={{ color: 'var(--text-muted)' }}>樱花飘落</span>
-                </span>
-              </div>
-              <div className="font-mono mono-scaled text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-                Steps 28 · CFG 6.0 · euler_ancestral / normal · Seed 424242 · 832×1216
-              </div>
-            </div>
+          <nav className="flex md:flex-col gap-1 overflow-x-auto md:overflow-visible" aria-label="设置索引">
+            {SETTINGS_SECTIONS.map((sec) => {
+              const Icon = sec.icon
+              const isActive = activeSection === sec.id
+              return (
+                <button
+                  key={sec.id}
+                  type="button"
+                  onClick={() => setActiveSection(sec.id)}
+                  className="flex items-center gap-2.5 px-2.5 py-2 rounded-md text-left transition-colors shrink-0 border"
+                  style={{
+                    backgroundColor: isActive ? 'var(--bg-surface)' : 'transparent',
+                    borderColor: isActive ? 'var(--border-strong)' : 'transparent',
+                    color: isActive ? 'var(--text-primary)' : 'var(--text-secondary)',
+                  }}
+                >
+                  <Icon
+                    size={16}
+                    weight={isActive ? 'duotone' : 'regular'}
+                    style={{ color: isActive ? sec.color : 'var(--text-muted)' }}
+                    className="shrink-0"
+                  />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold leading-tight">{sec.label}</div>
+                    <div className="text-[10px] truncate hidden md:block mt-0.5" style={{ color: 'var(--text-faint)' }}>
+                      {sec.hint}
+                    </div>
+                  </div>
+                </button>
+              )
+            })}
+          </nav>
+        </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-row md:flex-col gap-1.5 pt-2 md:pt-3 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+          <button
+            type="button"
+            onClick={() => {
+              onResetPrefs()
+              onNotify('已恢复默认外观设置（Monokai + Koma 默认字体 + 14px）', 'info')
+            }}
+            className="btn-secondary w-full px-3 py-1.5 text-xs inline-flex items-center justify-center gap-1.5"
+          >
+            <ArrowCounterClockwise size={14} />
+            <span>恢复默认设置</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onJumpTab('studio')}
+            className="btn-primary w-full px-3 py-1.5 text-xs inline-flex items-center justify-center gap-1.5"
+          >
+            <Sparkle size={14} weight="fill" />
+            <span>回到工作台</span>
+          </button>
+        </div>
+      </aside>
+
+      {/* Right Content Area */}
+      <div className="flex-1 overflow-y-auto p-4 md:p-5">
+        <div className="max-w-[980px] mx-auto space-y-4 pb-8">
+          {/* Compact Live Preview Bar (shown for appearance & typography) */}
+          {(activeSection === 'appearance' || activeSection === 'typography') && (
+            <div
+              className="surface-card p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+            >
+              <div className="space-y-1.5 min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs font-semibold">实时预览</span>
+                  <span className="tok-pill tok-cyan px-2 py-0.5 rounded font-mono mono-scaled text-[11px]">
+                    {activeMeta.name}
+                  </span>
+                  <span className="font-mono mono-scaled text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    {prefs.fontSize}px · 等宽 {prefs.monoScale}%
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="tok-pill tok-green px-2 py-0.5 rounded text-xs inline-flex items-center gap-1">
+                    <span className="font-mono mono-scaled font-medium">masterpiece</span>
+                    <span style={{ color: 'var(--text-muted)' }}>杰作</span>
+                  </span>
+                  <span className="tok-pill tok-cyan px-2 py-0.5 rounded text-xs inline-flex items-center gap-1">
+                    <span className="font-mono mono-scaled font-medium">1girl</span>
+                    <span style={{ color: 'var(--text-muted)' }}>1位女孩</span>
+                  </span>
+                  <span className="tok-pill tok-yellow px-2 py-0.5 rounded text-xs inline-flex items-center gap-1">
+                    <span className="font-mono mono-scaled font-medium">silver hair</span>
+                    <span className="font-mono mono-scaled font-semibold" style={{ color: 'var(--tok-yellow)' }}>
+                      1.2
+                    </span>
+                  </span>
+                  <span className="tok-pill tok-purple px-2 py-0.5 rounded text-xs inline-flex items-center gap-1">
+                    <span className="font-mono mono-scaled font-medium">cherry blossoms</span>
+                    <span style={{ color: 'var(--text-muted)' }}>樱花飘落</span>
+                  </span>
+                </div>
+              </div>
               <div
-                className="px-3 py-2 rounded-md border text-[11px] space-y-0.5"
-                style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+                className="px-3 py-1.5 rounded-md border text-[11px] space-y-0.5 shrink-0"
+                style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
               >
-                <div style={{ color: 'var(--text-muted)' }}>顶栏一键切换配对</div>
+                <div style={{ color: 'var(--text-muted)' }}>顶栏深浅配对</div>
                 <div className="font-mono font-medium">
                   <span style={{ color: 'var(--tok-yellow)' }}>{darkMeta.name}</span>
                   <span className="mx-1.5" style={{ color: 'var(--text-faint)' }}>↔</span>
                   <span style={{ color: 'var(--tok-cyan)' }}>{lightMeta.name}</span>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => onJumpTab('studio')}
-                className="btn-primary px-3.5 py-2 text-xs inline-flex items-center gap-1.5"
-              >
-                <Sparkle size={14} weight="fill" />
-                <span>回到工作台</span>
-              </button>
             </div>
-          </div>
-        </div>
+          )}
 
         {/* SECTION 1: Color Scheme Presets (7 Dark + 6 Light) */}
+        {activeSection === 'appearance' && (
         <section className="surface-card p-4 space-y-4">
           <div className="flex items-center justify-between gap-2">
             <div>
@@ -290,8 +347,10 @@ export function SettingsPage({
             </div>
           </div>
         </section>
+        )}
 
         {/* SECTION 2: Typography (Font Family + Size + Windows Fidelity Guarantee) */}
+        {activeSection === 'typography' && (
         <section className="surface-card p-4 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
@@ -483,8 +542,10 @@ export function SettingsPage({
             </div>
           </div>
         </section>
+        )}
 
         {/* SECTION 3: Interaction Preferences */}
+        {activeSection === 'interaction' && (
         <section className="surface-card p-4 space-y-3">
           <div>
             <h2 className="text-sm font-semibold m-0 flex items-center gap-2">
@@ -535,8 +596,10 @@ export function SettingsPage({
             </button>
           </div>
         </section>
+        )}
 
         {/* SECTION 4: Windows ComfyUI Workflow Quick Guide */}
+        {activeSection === 'workflow' && (
         <section className="surface-card p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -579,6 +642,8 @@ export function SettingsPage({
             </div>
           </div>
         </section>
+        )}
+        </div>
       </div>
     </div>
   )
