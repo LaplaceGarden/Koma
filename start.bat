@@ -57,13 +57,13 @@ if not exist "frontend\dist\index.html" (
 if not defined KOMA_PORT (
     for /f "usebackq delims=" %%P in (`".venv\Scripts\python.exe" backend\server.py --host 127.0.0.1 --find-port`) do set "KOMA_PORT=%%P"
     if not defined KOMA_PORT (
-        echo [ERROR] No available local port found ^(tried 7890 and 17890-17899^).
+        echo [ERROR] No available local port found ^(tried 17890-17899^).
         echo         Please set KOMA_PORT manually, e.g.: set KOMA_PORT=18080
         pause
         exit /b 1
     )
-    if not "!KOMA_PORT!"=="7890" (
-        echo [Notice] Port 7890 is unavailable. Using port !KOMA_PORT!...
+    if not "!KOMA_PORT!"=="17890" (
+        echo [Notice] Port 17890 is unavailable. Using port !KOMA_PORT!...
     )
 )
 

@@ -14,8 +14,8 @@ BACKEND_DIR = Path(__file__).resolve().parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-DEFAULT_PORT = 7890
-FALLBACK_PORTS = tuple(range(17890, 17900))
+DEFAULT_PORT = 17890
+FALLBACK_PORTS = tuple(range(17891, 17900))
 
 
 def is_port_available(host: str, port: int) -> bool:

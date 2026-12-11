@@ -437,13 +437,18 @@ def run_all_tests() -> None:
             print("[PASS] 7. Code review P0/P1/P2/P3 regression tests all verified")
 
             # 8. Round-2 Regression Tests (Custom Port Origin, DNS Rebinding Host/Sec-Fetch-Site, URL Normalization, Stored Empty Pos Node, Seed Cap)
-            # 8a. Same-origin custom port (e.g. --port 8080) allowed; DNS rebinding Host & cross-site Sec-Fetch-Site blocked (403)
+            # 8a. Same-origin custom port (e.g. --port 8080) allowed; port 7890 foreign origin, DNS rebinding Host & cross-site Sec-Fetch-Site blocked (403)
             ok_custom_port = client.post(
                 "/api/system/folders/scan",
                 headers={"Host": "127.0.0.1:8080", "Origin": "http://127.0.0.1:8080"},
             )
             assert ok_custom_port.status_code == 200, f"Custom port origin wrongly blocked: {ok_custom_port.status_code}"
-            dns_rebind = client.get("/api/artifacts", headers={"Host": "evil.example.com:7890"})
+            foreign_7890_origin = client.post(
+                "/api/system/folders/scan",
+                headers={"Host": "127.0.0.1:17890", "Origin": "http://127.0.0.1:7890"},
+            )
+            assert foreign_7890_origin.status_code == 403, f"Foreign port 7890 origin should be blocked: {foreign_7890_origin.status_code}"
+            dns_rebind = client.get("/api/artifacts", headers={"Host": "evil.example.com:17890"})
             assert dns_rebind.status_code == 403
             sec_fetch_block = client.get("/api/artifacts", headers={"Sec-Fetch-Site": "cross-site"})
             assert sec_fetch_block.status_code == 403

@@ -2,7 +2,7 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 
-const backendPort = process.env.KOMA_PORT || '7890'
+const backendPort = process.env.KOMA_PORT || '17890'
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],

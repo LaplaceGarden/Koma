@@ -20,11 +20,11 @@ fi
 
 if [ -z "${KOMA_PORT:-}" ]; then
   if KOMA_PORT="$(.venv/bin/python backend/server.py --host 127.0.0.1 --find-port)"; then
-    if [ "$KOMA_PORT" != "7890" ]; then
-      echo "[Notice] Port 7890 is unavailable. Using port ${KOMA_PORT}..."
+    if [ "$KOMA_PORT" != "17890" ]; then
+      echo "[Notice] Port 17890 is unavailable. Using port ${KOMA_PORT}..."
     fi
   else
-    echo "[ERROR] No available local port found (tried 7890 and 17890-17899)."
+    echo "[ERROR] No available local port found (tried 17890-17899)."
     echo "        Please set KOMA_PORT manually, e.g.: KOMA_PORT=18080 ./start.sh"
     exit 1
   fi
