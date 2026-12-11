@@ -18,5 +18,18 @@ if [ ! -f "frontend/dist/index.html" ]; then
   (cd frontend && { [ -d node_modules ] || npm install; } && npm run build)
 fi
 
-echo "[3/3] Starting Koma Workbench on http://127.0.0.1:7890 ..."
-exec .venv/bin/python backend/server.py --host 127.0.0.1 --port 7890 --open
+if [ -z "${KOMA_PORT:-}" ]; then
+  if KOMA_PORT="$(.venv/bin/python backend/server.py --host 127.0.0.1 --find-port)"; then
+    if [ "$KOMA_PORT" != "17890" ]; then
+      echo "[Notice] Port 17890 is unavailable. Using port ${KOMA_PORT}..."
+    fi
+  else
+    echo "[ERROR] No available local port found (tried 17890-17899)."
+    echo "        Please set KOMA_PORT manually, e.g.: KOMA_PORT=18080 ./start.sh"
+    exit 1
+  fi
+fi
+export KOMA_PORT
+
+echo "[3/3] Starting Koma Workbench on http://127.0.0.1:${KOMA_PORT} ..."
+exec .venv/bin/python backend/server.py --host 127.0.0.1 --open

@@ -437,13 +437,18 @@ def run_all_tests() -> None:
             print("[PASS] 7. Code review P0/P1/P2/P3 regression tests all verified")
 
             # 8. Round-2 Regression Tests (Custom Port Origin, DNS Rebinding Host/Sec-Fetch-Site, URL Normalization, Stored Empty Pos Node, Seed Cap)
-            # 8a. Same-origin custom port (e.g. --port 8080) allowed; DNS rebinding Host & cross-site Sec-Fetch-Site blocked (403)
+            # 8a. Same-origin custom port (e.g. --port 8080) allowed; port 7890 foreign origin, DNS rebinding Host & cross-site Sec-Fetch-Site blocked (403)
             ok_custom_port = client.post(
                 "/api/system/folders/scan",
                 headers={"Host": "127.0.0.1:8080", "Origin": "http://127.0.0.1:8080"},
             )
             assert ok_custom_port.status_code == 200, f"Custom port origin wrongly blocked: {ok_custom_port.status_code}"
-            dns_rebind = client.get("/api/artifacts", headers={"Host": "evil.example.com:7890"})
+            foreign_7890_origin = client.post(
+                "/api/system/folders/scan",
+                headers={"Host": "127.0.0.1:17890", "Origin": "http://127.0.0.1:7890"},
+            )
+            assert foreign_7890_origin.status_code == 403, f"Foreign port 7890 origin should be blocked: {foreign_7890_origin.status_code}"
+            dns_rebind = client.get("/api/artifacts", headers={"Host": "evil.example.com:17890"})
             assert dns_rebind.status_code == 403
             sec_fetch_block = client.get("/api/artifacts", headers={"Sec-Fetch-Site": "cross-site"})
             assert sec_fetch_block.status_code == 403
@@ -496,6 +501,41 @@ def run_all_tests() -> None:
             assert bad_seed.status_code == 422
 
             print("[PASS] 8. Round-2 review regressions (custom port, DNS rebind, URL normalize, sync scan, no-text wf, uint64 seed) verified")
+
+            # 9. Port availability probe (127.0.0.1, 0.0.0.0 wildcard, [::] dual-stack, and fallback selection)
+            import socket
+            from server import find_available_port, is_port_available
+
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free_sock:
+                free_sock.bind(("127.0.0.1", 0))
+                free_port = free_sock.getsockname()[1]
+            assert is_port_available("127.0.0.1", free_port) is True
+
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as lo_sock:
+                lo_sock.bind(("127.0.0.1", 0))
+                lo_sock.listen(1)
+                lo_port = lo_sock.getsockname()[1]
+                assert is_port_available("127.0.0.1", lo_port) is False
+                chosen = find_available_port("127.0.0.1", preferred=lo_port, fallbacks=(free_port,))
+                assert chosen == free_port
+
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as any_sock:
+                any_sock.bind(("0.0.0.0", 0))
+                any_sock.listen(1)
+                any_port = any_sock.getsockname()[1]
+                assert is_port_available("127.0.0.1", any_port) is False
+
+            try:
+                with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as dual_sock:
+                    dual_sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                    dual_sock.bind(("::", 0))
+                    dual_sock.listen(1)
+                    dual_port = dual_sock.getsockname()[1]
+                    assert is_port_available("127.0.0.1", dual_port) is False
+            except OSError:
+                pass  # Skip IPv6 dual-stack assertion if host disables IPv6
+
+            print("[PASS] 9. Port availability & fallback probe (loopback, 0.0.0.0, [::] dual-stack) verified")
 
         print("\nALL BACKEND TESTS PASSED!")
     finally:

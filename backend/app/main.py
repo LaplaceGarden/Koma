@@ -32,13 +32,11 @@ def _allowed_local_hosts() -> set[str]:
 
 
 def _allowed_local_origins() -> set[str]:
-    port = os.environ.get("KOMA_PORT", "7890")
+    port = os.environ.get("KOMA_PORT", "17890")
     configured_host = os.environ.get("KOMA_HOST", "127.0.0.1").strip()
     origins = {
         f"http://127.0.0.1:{port}",
         f"http://localhost:{port}",
-        "http://127.0.0.1:7890",
-        "http://localhost:7890",
         "http://127.0.0.1:5173",
         "http://localhost:5173",
         "http://127.0.0.1:4173",
