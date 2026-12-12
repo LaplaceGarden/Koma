@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import ctypes
+import ipaddress
+import json
 import os
 import shlex
 import subprocess
-import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+import httpx
 
 from .config import DATA_DIR, ensure_dirs
 from .db import get_settings
@@ -20,6 +24,133 @@ _last_error: str = ""
 _log_file_handle: Any = None
 
 COMFY_LOG_PATH = DATA_DIR / "comfyui-bg.log"
+COMFY_STATE_PATH = DATA_DIR / "comfyui-managed.json"
+
+
+def _get_process_create_time(pid: int) -> float | None:
+    """Return a stable process start timestamp for PID-reuse verification, or None if not running."""
+    if pid <= 0:
+        return None
+    if os.name == "nt":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return None
+        try:
+            exit_code = ctypes.c_ulong(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) or exit_code.value != STILL_ACTIVE:
+                return None
+
+            class FILETIME(ctypes.Structure):
+                _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+            creation = FILETIME()
+            exit_t = FILETIME()
+            kernel_t = FILETIME()
+            user_t = FILETIME()
+            if not kernel32.GetProcessTimes(
+                handle,
+                ctypes.byref(creation),
+                ctypes.byref(exit_t),
+                ctypes.byref(kernel_t),
+                ctypes.byref(user_t),
+            ):
+                return None
+            ft = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+            return float(ft)
+        finally:
+            kernel32.CloseHandle(handle)
+    else:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return None
+        stat_path = Path(f"/proc/{pid}/stat")
+        if stat_path.is_file():
+            try:
+                raw = stat_path.read_text(encoding="utf-8", errors="ignore")
+                after_comm = raw.rsplit(")", 1)[-1].split()
+                if len(after_comm) > 19:
+                    return float(after_comm[19])
+            except Exception:
+                pass
+        return 1.0
+
+
+def _save_managed_state(pid: int, create_time: float | None, root: str) -> None:
+    try:
+        ensure_dirs()
+        COMFY_STATE_PATH.write_text(
+            json.dumps(
+                {
+                    "pid": int(pid),
+                    "create_time": create_time,
+                    "started_at": time.time(),
+                    "root": root,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _clear_managed_state() -> None:
+    try:
+        if COMFY_STATE_PATH.exists():
+            COMFY_STATE_PATH.unlink()
+    except OSError:
+        pass
+
+
+def _load_alive_persisted_pid() -> int | None:
+    """If Koma restarted while a previously managed ComfyUI process is still alive, recover its verified PID."""
+    if not COMFY_STATE_PATH.is_file():
+        return None
+    try:
+        data = json.loads(COMFY_STATE_PATH.read_text(encoding="utf-8"))
+        pid = int(data.get("pid") or 0)
+        saved_ct = data.get("create_time")
+    except Exception:
+        _clear_managed_state()
+        return None
+    if pid <= 0:
+        _clear_managed_state()
+        return None
+    live_ct = _get_process_create_time(pid)
+    if live_ct is None:
+        _clear_managed_state()
+        return None
+    if saved_ct is not None and abs(float(live_ct) - float(saved_ct)) > 1e-3:
+        # PID was recycled by the OS for a different process
+        _clear_managed_state()
+        return None
+    return pid
+
+
+def is_local_comfyui_url(raw_url: str) -> bool:
+    """Return True only if comfyui_url targets this local machine (loopback / localhost)."""
+    parsed = urlparse((raw_url or "http://127.0.0.1:8188").strip())
+    host = (parsed.hostname or "").strip().lower().strip("[]")
+    if host in ("", "localhost", "127.0.0.1", "::1", "0.0.0.0"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def probe_comfyui_reachable(raw_url: str, timeout: float = 1.0) -> bool:
+    """Synchronous lightweight health probe for ComfyUI (used by tray / sync callers)."""
+    base = (raw_url or "http://127.0.0.1:8188").strip().rstrip("/")
+    try:
+        r = httpx.get(f"{base}/system_stats", trust_env=False, timeout=timeout)
+        return r.status_code == 200
+    except Exception:
+        return False
 
 
 def _is_portable_root(root: Path) -> bool:
@@ -95,8 +226,6 @@ def _build_launch_command(root: Path, settings: dict[str, str]) -> tuple[list[st
         main_py = root / "ComfyUI" / "main.py"
         argv = [str(python_exe), "-s", str(main_py)]
         cwd = root
-        if "--windows-standalone-build" not in extra_args and os.name == "nt":
-            argv.append("--windows-standalone-build")
     else:
         venv_py = _find_venv_python(root)
         if venv_py is None:
@@ -108,6 +237,10 @@ def _build_launch_command(root: Path, settings: dict[str, str]) -> tuple[list[st
         cwd = root
 
     argv.extend(extra_args)
+
+    # Prevent ComfyUI from popping up a browser tab automatically unless user explicitly asked for --auto-launch
+    if "--auto-launch" not in argv and "--disable-auto-launch" not in argv:
+        argv.append("--disable-auto-launch")
 
     # Sync --port with configured comfyui_url if user didn't explicitly specify --port
     if "--port" not in argv:
@@ -127,6 +260,7 @@ def _cleanup_finished_proc_locked() -> None:
         if ret != 0:
             _last_error = f"ComfyUI 进程异常退出（退出码 {ret}），请查看后台日志。"
         _managed_proc = None
+        _clear_managed_state()
         if _log_file_handle is not None:
             try:
                 _log_file_handle.close()
@@ -135,17 +269,25 @@ def _cleanup_finished_proc_locked() -> None:
             _log_file_handle = None
 
 
+def _get_active_managed_pid_locked() -> int | None:
+    _cleanup_finished_proc_locked()
+    if _managed_proc is not None and _managed_proc.poll() is None:
+        return int(_managed_proc.pid)
+    return _load_alive_persisted_pid()
+
+
 def get_launcher_status(connected: bool, settings: dict[str, str] | None = None) -> dict[str, Any]:
     cfg = settings if settings is not None else get_settings()
-    root = resolve_comfyui_root(cfg)
+    comfy_url = (cfg.get("comfyui_url") or "http://127.0.0.1:8188").strip()
+    local_target = is_local_comfyui_url(comfy_url)
+    root = resolve_comfyui_root(cfg) if local_target else None
     with _lock:
-        _cleanup_finished_proc_locked()
-        alive = _managed_proc is not None and _managed_proc.poll() is None
-        pid = int(_managed_proc.pid) if alive and _managed_proc is not None else None
-        # Process is alive and ComfyUI HTTP endpoint isn't ready yet -> starting
-        starting = alive and not connected
+        pid = _get_active_managed_pid_locked()
+        alive = pid is not None
+        # Only report starting when target URL is local (remote URLs would otherwise stay stuck in starting)
+        starting = alive and local_target and not connected
         return {
-            "configured": root is not None,
+            "configured": (root is not None) and local_target,
             "resolved_root": str(root) if root is not None else "",
             "managed": alive,
             "pid": pid,
@@ -155,34 +297,43 @@ def get_launcher_status(connected: bool, settings: dict[str, str] | None = None)
         }
 
 
-def start_comfyui_background(already_connected: bool = False) -> dict[str, Any]:
+def start_comfyui_background(already_connected: bool | None = None) -> dict[str, Any]:
     global _managed_proc, _started_at, _last_error, _log_file_handle
     settings = get_settings()
+    comfy_url = (settings.get("comfyui_url") or "http://127.0.0.1:8188").strip()
+
+    if not is_local_comfyui_url(comfy_url):
+        raise RuntimeError(
+            f"当前 ComfyUI 地址（{comfy_url}）指向远端主机，无法在本机后台启动；如需本地启动请先在「引擎与存储」将地址改为 http://127.0.0.1:8188。"
+        )
+
+    if already_connected is None:
+        already_connected = probe_comfyui_reachable(comfy_url, timeout=1.0)
+
     root = resolve_comfyui_root(settings)
 
     with _lock:
-        _cleanup_finished_proc_locked()
+        existing_pid = _get_active_managed_pid_locked()
         if already_connected:
             _last_error = ""
-            alive = _managed_proc is not None and _managed_proc.poll() is None
             return {
                 "ok": True,
                 "already_running": True,
                 "starting": False,
-                "managed": alive,
-                "pid": int(_managed_proc.pid) if alive and _managed_proc else None,
+                "managed": existing_pid is not None,
+                "pid": existing_pid,
                 "resolved_root": str(root) if root else "",
                 "log_path": str(COMFY_LOG_PATH),
                 "message": "ComfyUI 已经在运行中",
             }
 
-        if _managed_proc is not None and _managed_proc.poll() is None:
+        if existing_pid is not None:
             return {
                 "ok": True,
                 "already_running": False,
                 "starting": True,
                 "managed": True,
-                "pid": int(_managed_proc.pid),
+                "pid": existing_pid,
                 "resolved_root": str(root) if root else "",
                 "log_path": str(COMFY_LOG_PATH),
                 "message": "ComfyUI 后台正在启动中，请稍候…",
@@ -216,7 +367,6 @@ def start_comfyui_background(already_connected: bool = False) -> dict[str, Any]:
             "close_fds": True,
         }
         if os.name == "nt":
-            # Hide console window cleanly on Windows and isolate process group
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
                 subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
             )
@@ -235,6 +385,7 @@ def start_comfyui_background(already_connected: bool = False) -> dict[str, Any]:
         _started_at = time.time()
         _last_error = ""
         _log_file_handle = log_f
+        _save_managed_state(int(proc.pid), _get_process_create_time(int(proc.pid)), str(root))
 
         return {
             "ok": True,
@@ -244,21 +395,21 @@ def start_comfyui_background(already_connected: bool = False) -> dict[str, Any]:
             "pid": int(proc.pid),
             "resolved_root": str(root),
             "log_path": str(COMFY_LOG_PATH),
-            "message": "已在后台启动 ComfyUI，通常需要 10~30 秒完成初始化",
+            "message": "已在后台静默启动 ComfyUI，通常需要 10~30 秒完成初始化",
         }
 
 
 def stop_comfyui_background() -> dict[str, Any]:
     global _managed_proc, _last_error, _log_file_handle
     with _lock:
-        _cleanup_finished_proc_locked()
-        if _managed_proc is None:
+        pid = _get_active_managed_pid_locked()
+        if pid is None:
+            _clear_managed_state()
             return {
                 "ok": True,
                 "stopped": False,
                 "message": "当前没有由 Koma 启动的 ComfyUI 后台进程",
             }
-        pid = int(_managed_proc.pid)
         try:
             if os.name == "nt":
                 subprocess.run(
@@ -270,16 +421,28 @@ def stop_comfyui_background() -> dict[str, Any]:
                     check=False,
                 )
             else:
-                _managed_proc.terminate()
-                try:
-                    _managed_proc.wait(timeout=6)
-                except subprocess.TimeoutExpired:
-                    _managed_proc.kill()
+                if _managed_proc is not None and int(_managed_proc.pid) == pid:
+                    _managed_proc.terminate()
+                    try:
+                        _managed_proc.wait(timeout=6)
+                    except subprocess.TimeoutExpired:
+                        _managed_proc.kill()
+                else:
+                    import signal
+
+                    try:
+                        os.killpg(pid, signal.SIGTERM)
+                    except OSError:
+                        try:
+                            os.kill(pid, signal.SIGTERM)
+                        except OSError:
+                            pass
         except Exception as exc:
             raise RuntimeError(f"停止 ComfyUI 后台进程失败: {exc}") from exc
         finally:
             _managed_proc = None
             _last_error = ""
+            _clear_managed_state()
             if _log_file_handle is not None:
                 try:
                     _log_file_handle.close()

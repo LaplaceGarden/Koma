@@ -202,11 +202,59 @@ def _extract_comfyui_graph(prompt_graph: dict[str, Any]) -> dict[str, Any]:
                     return resolved
         return ""
 
-    ksampler_node: dict[str, Any] | None = None
+    def traces_to_empty_latent(ref: Any, visited: set[str] | None = None) -> bool:
+        if not isinstance(ref, list) or not ref:
+            return False
+        nid = str(ref[0])
+        if visited is None:
+            visited = set()
+        if nid in visited:
+            return False
+        visited.add(nid)
+        node = prompt_graph.get(nid)
+        if not isinstance(node, dict):
+            return False
+        cls = str(node.get("class_type", ""))
+        if cls in ("EmptyLatentImage", "EmptySD3LatentImage", "EmptyFlux2LatentImage") or (
+            "Empty" in cls and "Latent" in cls
+        ):
+            return True
+        # Stop at another sampler or image encoder (those are downstream / img2img stages)
+        if "KSampler" in cls or cls in ("SamplerCustom", "SamplerCustomAdvanced") or "VAEEncode" in cls:
+            return False
+        inputs = node.get("inputs", {}) or {}
+        if cls in ("ComfySwitchNode", "SwitchNode") and "switch" in inputs:
+            branch_key = "on_true" if bool(inputs.get("switch")) else "on_false"
+            return traces_to_empty_latent(inputs.get(branch_key), visited)
+        for key in ("samples", "latent", "latent_image", "input"):
+            if isinstance(inputs.get(key), list) and traces_to_empty_latent(inputs.get(key), visited):
+                return True
+        return False
+
+    def select_primary_sampler(candidates: list[tuple[int, dict[str, Any]]]) -> dict[str, Any] | None:
+        if not candidates:
+            return None
+
+        def score(item: tuple[int, dict[str, Any]]) -> tuple[int, int, float, int]:
+            topo_idx, node = item
+            cls = str(node.get("class_type", "")).lower()
+            meta = node.get("_meta")
+            title = str(meta.get("title", "")).lower() if isinstance(meta, dict) else ""
+            inputs = node.get("inputs", {}) or {}
+            is_empty = 1 if traces_to_empty_latent(inputs.get("latent_image")) else 0
+            not_detailer = 0 if ("detailer" in cls or "detailer" in title or "refiner" in title) else 1
+            raw_denoise = inputs.get("denoise")
+            denoise_val = float(raw_denoise) if isinstance(raw_denoise, (int, float)) else 1.0
+            # Prefer EmptyLatent-connected -> non-detailer -> highest denoise -> earliest upstream node
+            return (is_empty, not_detailer, denoise_val, -topo_idx)
+
+        return max(candidates, key=score)[1]
+
+    sampler_candidates: list[tuple[int, dict[str, Any]]] = []
     clip_texts: list[str] = []
     has_unet_loader = False
 
-    for _nid, node in _collect_active_nodes(prompt_graph):
+    for topo_idx, (_nid, node) in enumerate(_collect_active_nodes(prompt_graph)):
         if not isinstance(node, dict):
             continue
         cls = str(node.get("class_type", ""))
@@ -235,12 +283,14 @@ def _extract_comfyui_graph(prompt_graph: dict[str, Any]) -> dict[str, Any]:
                     "strength_model": inputs.get("strength_model", 1.0),
                     "strength_clip": inputs.get("strength_clip", inputs.get("strength_model", 1.0)),
                 })
-        elif "KSampler" in cls or cls == "SamplerCustom":
-            ksampler_node = node
+        elif "KSampler" in cls or cls in ("SamplerCustom", "SamplerCustomAdvanced"):
+            sampler_candidates.append((topo_idx, node))
         elif cls == "CLIPTextEncode":
             txt = inputs.get("text")
             if isinstance(txt, str) and txt.strip():
                 clip_texts.append(txt.strip())
+
+    ksampler_node = select_primary_sampler(sampler_candidates)
 
     if ksampler_node:
         inputs = ksampler_node.get("inputs", {}) or {}

@@ -85,6 +85,9 @@ export function LightboxModal({
   const [copiedField, setCopiedField] = useState<string | null>(null)
   const modalRootRef = useRef<HTMLDivElement | null>(null)
   const prevOpenRef = useRef(false)
+  const immersiveRef = useRef(immersive)
+  immersiveRef.current = immersive
+  const autoImmersiveFromFsRef = useRef(false)
 
   const currentIndex = artifacts.findIndex((a) => a.id === artifactId)
   const prevArt =
@@ -105,6 +108,7 @@ export function LightboxModal({
     if (!el) return
     try {
       if (!document.fullscreenElement) {
+        autoImmersiveFromFsRef.current = !immersiveRef.current
         setImmersive(true)
         await el.requestFullscreen()
       } else {
@@ -112,6 +116,7 @@ export function LightboxModal({
       }
     } catch {
       // Fallback to viewport immersive mode if browser blocks fullscreen API
+      autoImmersiveFromFsRef.current = false
       setImmersive((v) => !v)
     }
   }, [])
@@ -120,6 +125,7 @@ export function LightboxModal({
   useEffect(() => {
     const isOpen = artifactId != null
     if (isOpen && !prevOpenRef.current) {
+      autoImmersiveFromFsRef.current = false
       if (initialSlideshow) {
         setImmersive(true)
         setPlaying(artifacts.length > 1)
@@ -128,6 +134,7 @@ export function LightboxModal({
         setPlaying(false)
       }
     } else if (!isOpen && prevOpenRef.current) {
+      autoImmersiveFromFsRef.current = false
       setPlaying(false)
       setImmersive(false)
       if (document.fullscreenElement) {
@@ -137,12 +144,17 @@ export function LightboxModal({
     prevOpenRef.current = isOpen
   }, [artifactId, initialSlideshow, artifacts.length])
 
-  // Sync native browser fullscreen state
+  // Sync native browser fullscreen state (restore sidebar if immersive was auto-enabled by fullscreen)
   useEffect(() => {
     const onFsChange = () => {
       const active = Boolean(document.fullscreenElement)
       setIsNativeFullscreen(active)
-      if (active) setImmersive(true)
+      if (active) {
+        setImmersive(true)
+      } else if (autoImmersiveFromFsRef.current) {
+        autoImmersiveFromFsRef.current = false
+        setImmersive(false)
+      }
     }
     document.addEventListener('fullscreenchange', onFsChange)
     return () => document.removeEventListener('fullscreenchange', onFsChange)
@@ -221,12 +233,17 @@ export function LightboxModal({
         if (document.fullscreenElement) {
           document.exitFullscreen().catch(() => {})
         } else if (immersive) {
+          autoImmersiveFromFsRef.current = false
           setPlaying(false)
           setImmersive(false)
         } else {
           onClose()
         }
+        return
       }
+      // Do not hijack browser shortcuts (e.g. Ctrl+F find, Ctrl+Shift+I DevTools, Alt+Arrow navigation)
+      if (e.ctrlKey || e.metaKey || e.altKey) return
+
       if (e.key === 'ArrowLeft' && prevArt) onNavigate(prevArt.id)
       if (e.key === 'ArrowRight' && nextArt) onNavigate(nextArt.id)
       if (e.key === ' ' && artifacts.length > 1) {
@@ -239,6 +256,7 @@ export function LightboxModal({
       }
       if (e.key === 'i' || e.key === 'I') {
         e.preventDefault()
+        autoImmersiveFromFsRef.current = false
         setImmersive((v) => !v)
       }
     }

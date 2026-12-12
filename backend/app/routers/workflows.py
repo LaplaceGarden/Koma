@@ -45,6 +45,7 @@ def _serialize_workflow(row: Any, include_json: bool = True) -> dict[str, Any]:
         "sampler_candidates": info.get("sampler_candidates", []),
         "latent_candidates": info.get("latent_candidates", []),
         "detected_params": info.get("detected_params", {}),
+        "detected_loras": info.get("detected_loras", []),
         "has_placeholders": "{{positive}}" in (d["workflow_json"] or ""),
         "is_builtin": bool(d["is_builtin"]),
         "use_count": int(d["use_count"] or 0),

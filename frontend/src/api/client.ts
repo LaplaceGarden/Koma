@@ -7,6 +7,7 @@ import type {
   DuplicateGroup,
   GenerationJob,
   GenerationResourcesResponse,
+  LoraProfile,
   PromptPreset,
   PromptTag,
   PromptTagChip,
@@ -37,6 +38,22 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
     throw new Error(msg)
   }
   return res.json() as Promise<T>
+}
+
+export function normalizeLoraKey(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^(\.\/)+/, '')
+    .replace(/^\/+/, '')
+    .replace(/\/{2,}/g, '/')
+}
+
+function encodeLoraPath(fileName: string): string {
+  return normalizeLoraKey(fileName)
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/')
 }
 
 export function formatBytes(bytes: number): string {
@@ -293,6 +310,31 @@ export const api = {
   updateWorkflow: (id: number, body: Partial<{ name: string; description: string; model_arch: string; workflow_json: string; bindings: ComfyWorkflowBindings }>) =>
     request<ComfyWorkflow>(`/api/workflows/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteWorkflow: (id: number) => request<{ ok: boolean }>(`/api/workflows/${id}`, { method: 'DELETE' }),
+
+  // LoRA Profiles
+  getLoraProfiles: () => request<LoraProfile[]>('/api/loras/profiles'),
+  upsertLoraProfile: (
+    fileName: string,
+    body: {
+      display_name: string
+      model_arch: string
+      recommended_weight: number
+      trigger_words: string[]
+      recommended_tags: string[]
+      notes: string
+    },
+  ) =>
+    request<LoraProfile>(`/api/loras/profiles/${encodeLoraPath(fileName)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  deleteLoraProfile: (fileName: string) =>
+    request<{ ok: boolean }>(`/api/loras/profiles/${encodeLoraPath(fileName)}`, { method: 'DELETE' }),
+  autoDetectLoraProfiles: (body: { file_name?: string; fetch_civitai?: boolean; overwrite?: boolean; dry_run?: boolean }) =>
+    request<{ ok: boolean; dry_run?: boolean; detected: number; skipped: number; civitai_circuit_opened?: boolean; profiles: LoraProfile[] }>(
+      '/api/loras/profiles/auto-detect',
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
   extractArtifactTags: (id: number, body: { category_id: number; polarity: 'positive' | 'negative'; model_hint: 'both' | 'illustrious' | 'anima' }) =>
     request<{ created: number; skipped: number; total_parsed: number }>(`/api/artifacts/${id}/extract-tags`, {
       method: 'POST',

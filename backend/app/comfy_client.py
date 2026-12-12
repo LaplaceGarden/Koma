@@ -99,6 +99,7 @@ def inspect_comfy_workflow(raw_data: Any) -> dict[str, Any]:
     latent_candidates: list[str] = []
     detected_arch = "custom"
     detected_params: dict[str, Any] = {}
+    detected_loras: list[str] = []
 
     for nid, node in valid_nodes.items():
         cls = str(node.get("class_type", ""))
@@ -178,6 +179,11 @@ def inspect_comfy_workflow(raw_data: Any) -> dict[str, Any]:
             role = "vae"
             if "vae_node" not in bindings:
                 bindings["vae_node"] = nid
+        elif "LoraLoader" in cls:
+            role = "lora"
+            lname = str(inputs.get("lora_name", "")).strip()
+            if lname and lname not in detected_loras:
+                detected_loras.append(lname)
         elif cls in ("SaveImage", "SaveAnimatedWEBP", "PreviewImage"):
             role = "save"
             if cls == "SaveImage" and "save_node" not in bindings:
@@ -227,6 +233,7 @@ def inspect_comfy_workflow(raw_data: Any) -> dict[str, Any]:
         "detected_arch": detected_arch,
         "bindings": bindings,
         "detected_params": detected_params,
+        "detected_loras": detected_loras,
         "nodes": nodes_summary,
         "text_candidates": text_candidates,
         "sampler_candidates": sampler_candidates,
@@ -317,17 +324,25 @@ def apply_workflow_bindings(
 
     if req.override_workflow_model:
         ckpt_id = b.get("checkpoint_node")
-        if ckpt_id and str(ckpt_id) in graph and req.checkpoint:
-            graph[str(ckpt_id)].setdefault("inputs", {})["ckpt_name"] = req.checkpoint
         unet_id = b.get("unet_node")
-        if unet_id and str(unet_id) in graph and req.unet_name:
+        has_ckpt = bool(ckpt_id and str(ckpt_id) in graph)
+        has_unet = bool(unet_id and str(unet_id) in graph)
+
+        if has_ckpt and req.checkpoint:
+            graph[str(ckpt_id)].setdefault("inputs", {})["ckpt_name"] = req.checkpoint
+        if has_unet and req.unet_name:
             graph[str(unet_id)].setdefault("inputs", {})["unet_name"] = req.unet_name
-        clip_id = b.get("clip_node")
-        if clip_id and str(clip_id) in graph and req.clip_name:
-            graph[str(clip_id)].setdefault("inputs", {})["clip_name"] = req.clip_name
-        vae_id = b.get("vae_node")
-        if vae_id and str(vae_id) in graph and req.vae_name:
-            graph[str(vae_id)].setdefault("inputs", {})["vae_name"] = req.vae_name
+
+        # Only override standalone CLIP / VAE loaders on split-loader workflows (e.g. Anima UNET)
+        # or when no CheckpointLoader is present, preventing hidden Qwen defaults from breaking
+        # SDXL/Illustrious workflows that attach an external VAELoader.
+        if has_unet or not has_ckpt:
+            clip_id = b.get("clip_node")
+            if clip_id and str(clip_id) in graph and req.clip_name:
+                graph[str(clip_id)].setdefault("inputs", {})["clip_name"] = req.clip_name
+            vae_id = b.get("vae_node")
+            if vae_id and str(vae_id) in graph and req.vae_name:
+                graph[str(vae_id)].setdefault("inputs", {})["vae_name"] = req.vae_name
 
     save_id = b.get("save_node")
     if save_id and str(save_id) in graph and req.filename_prefix:

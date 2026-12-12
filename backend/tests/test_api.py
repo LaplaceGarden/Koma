@@ -549,6 +549,15 @@ def run_all_tests() -> None:
             test_a1111_lora_stripping_and_cfg_zero()
             print("[PASS] 10. Built-in offline dictionary, proxy bypass, LoRA stripping & CFG=0 verified")
 
+            # 11. P0 regression suite (launcher lifecycle, SDXL VAE guard, multi-stage metadata, cancel order, LoRA subdirs)
+            import unittest
+            from test_p0_regressions import P0RegressionTests
+
+            suite = unittest.defaultTestLoader.loadTestsFromTestCase(P0RegressionTests)
+            result = unittest.TextTestRunner(verbosity=1).run(suite)
+            assert result.wasSuccessful(), "P0RegressionTests failed!"
+            print("[PASS] 11. P0 regression suite verified")
+
         print("\nALL BACKEND TESTS PASSED!")
     finally:
         shutil.rmtree(TEST_DATA_DIR, ignore_errors=True)

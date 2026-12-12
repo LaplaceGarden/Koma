@@ -180,12 +180,15 @@ def main() -> None:
             pass
 
     def on_start_comfy_bg(_icon: Any, _item: Any) -> None:
-        try:
-            from app.comfy_launcher import start_comfyui_background
+        def _worker() -> None:
+            try:
+                from app.comfy_launcher import start_comfyui_background
 
-            start_comfyui_background(already_connected=False)
-        except Exception as exc:
-            print(f"[Koma Tray] Start ComfyUI failed: {exc}")
+                start_comfyui_background()
+            except Exception as exc:
+                print(f"[Koma Tray] Start ComfyUI failed: {exc}")
+
+        threading.Thread(target=_worker, name="koma-start-comfy", daemon=True).start()
 
     def on_stop_comfy_bg(_icon: Any, _item: Any) -> None:
         try:
@@ -196,6 +199,12 @@ def main() -> None:
             print(f"[Koma Tray] Stop ComfyUI failed: {exc}")
 
     def on_quit(icon: Any, _item: Any) -> None:
+        try:
+            from app.comfy_launcher import stop_comfyui_background
+
+            stop_comfyui_background()
+        except Exception as exc:
+            print(f"[Koma Tray] Stop ComfyUI on quit failed: {exc}")
         server.should_exit = True
         icon.stop()
 

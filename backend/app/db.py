@@ -206,6 +206,21 @@ CREATE TABLE IF NOT EXISTS generation_jobs (
     finished_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS lora_profiles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_name TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL DEFAULT '',
+    model_arch TEXT NOT NULL DEFAULT 'unknown',
+    recommended_weight REAL NOT NULL DEFAULT 0.8,
+    trigger_words_json TEXT NOT NULL DEFAULT '[]',
+    recommended_tags_json TEXT NOT NULL DEFAULT '[]',
+    notes TEXT NOT NULL DEFAULT '',
+    civitai_model_id INTEGER,
+    sha256 TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_prompt_tags_cat ON prompt_tags(category_id);
 CREATE INDEX IF NOT EXISTS idx_prompt_tags_polarity ON prompt_tags(polarity);
 CREATE INDEX IF NOT EXISTS idx_prompt_tags_fav ON prompt_tags(is_favorite DESC, use_count DESC);

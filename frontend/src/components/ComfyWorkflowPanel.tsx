@@ -9,14 +9,19 @@ import {
   X,
 } from '@phosphor-icons/react'
 import { useRef, useState } from 'react'
-import { api } from '../api/client'
-import type { ComfyWorkflow, ComfyWorkflowBindings } from '../types'
+import { api, normalizeLoraKey } from '../api/client'
+import type { ComfyWorkflow, ComfyWorkflowBindings, LoraProfile } from '../types'
+import { LoraInfoCard } from './LoraInfoCard'
 
 interface ComfyWorkflowPanelProps {
   workflows: ComfyWorkflow[]
   selectedWorkflowId: number | null
   bindingsOverride: ComfyWorkflowBindings
   overrideModel: boolean
+  loraProfiles?: Map<string, LoraProfile>
+  onInjectTriggers?: (words: string[]) => void
+  onInjectRecommended?: (tags: string[]) => void
+  onEditLoraProfile?: (fileName: string) => void
   onSelectWorkflow: (wf: ComfyWorkflow | null, preserveParams?: boolean) => void
   onChangeBindings: (next: ComfyWorkflowBindings) => void
   onToggleOverrideModel: (next: boolean) => void
@@ -29,6 +34,10 @@ export function ComfyWorkflowPanel({
   selectedWorkflowId,
   bindingsOverride,
   overrideModel,
+  loraProfiles,
+  onInjectTriggers,
+  onInjectRecommended,
+  onEditLoraProfile,
   onSelectWorkflow,
   onChangeBindings,
   onToggleOverrideModel,
@@ -369,6 +378,32 @@ export function ComfyWorkflowPanel({
               </span>
             )}
           </div>
+
+          {/* Detected Workflow LoRAs: Live Description & Quick Trigger Injection */}
+          {activeWf.detected_loras && activeWf.detected_loras.length > 0 && onInjectTriggers && onInjectRecommended && onEditLoraProfile && (
+            <div className="pt-2 border-t space-y-1.5" style={{ borderColor: 'var(--border-subtle)' }}>
+              <div className="text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                工作流内置 LoRA 实时说明与触发词
+              </div>
+              <div className="space-y-1.5">
+                {activeWf.detected_loras.map((lname) => {
+                  const normKey = normalizeLoraKey(lname)
+                  const prof = loraProfiles?.get(normKey)
+                  return (
+                    <LoraInfoCard
+                      key={normKey}
+                      fileName={normKey}
+                      profile={prof}
+                      onInjectTriggers={onInjectTriggers}
+                      onInjectRecommended={onInjectRecommended}
+                      onEdit={onEditLoraProfile}
+                      compact
+                    />
+                  )
+                })}
+              </div>
+            </div>
+          )}
         </div>
       ) : (
         <div

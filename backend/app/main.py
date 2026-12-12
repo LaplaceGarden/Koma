@@ -11,9 +11,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from .comfy_launcher import stop_comfyui_background
 from .config import FRONTEND_DIST_DIR
 from .db import close_shared_connection, db_session, get_settings, init_db, utc_now
-from .routers import artifacts, generate, system, tags, workflows
+from .routers import artifacts, generate, loras, system, tags, workflows
 from .storage_service import scan_watched_folders
 
 
@@ -86,6 +87,10 @@ async def lifespan(_app: FastAPI):
     if settings.get("auto_scan_on_start", "true").lower() == "true":
         asyncio.create_task(asyncio.to_thread(scan_watched_folders))
     yield
+    try:
+        stop_comfyui_background()
+    except Exception:
+        pass
     close_shared_connection()
 
 
@@ -153,6 +158,7 @@ app.include_router(tags.router)
 app.include_router(artifacts.router)
 app.include_router(generate.router)
 app.include_router(workflows.router)
+app.include_router(loras.router)
 app.include_router(system.router)
 
 

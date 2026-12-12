@@ -24,6 +24,7 @@ router = APIRouter(prefix="/api/generate", tags=["generate"])
 # Lightweight pub-sub broker for live job progress SSE
 _sse_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
 _active_tasks: dict[str, asyncio.Task[Any]] = {}
+_cancelled_job_ids: set[str] = set()
 _comfy_exec_lock: asyncio.Lock | None = None
 _running_comfy_job_id: str | None = None
 
@@ -112,21 +113,24 @@ async def get_generation_resources() -> dict[str, Any]:
     if health["connected"]:
         resources = await client.get_available_resources()
     else:
+        from .loras import _find_local_lora_files
+
+        local_loras = sorted(str(Path(k)) for k in _find_local_lora_files().keys())
         resources = {
             "checkpoints": [
+                "WAI-Nsfw-Illustrious-17.safetensors",
                 "illustriousXL_v10.safetensors",
-                "waiNSFWIllustrious_v140.safetensors",
-                "hassakuXLIllustrious_v21.safetensors",
             ],
             "unets": [
-                "anima_aesthetic_v1.safetensors",
-                "anima_base_v1.safetensors",
-                "anima_turbo_v1.safetensors",
+                "WAI-ANIMA1.safetensors",
+                "Hoseki_LustrousMix_animaBaseV1_v1.safetensors",
+                "NovaAnimeAMV802B.safetensors",
+                "anima-turbo-v1.2b.safetensors",
             ],
             "clips": ["qwen_3_06b_base.safetensors", "qwen_2.5_vl_7b_fp8.safetensors"],
-            "clip_types": ["qwen_image", "anima", "stable_diffusion", "sdxl"],
+            "clip_types": ["stable_diffusion", "qwen_image", "anima", "sdxl"],
             "vaes": ["qwen_image_vae.safetensors", "sdxl_vae.safetensors"],
-            "loras": ["anime_lineart_boost.safetensors", "lighting_cinematic_v2.safetensors"],
+            "loras": local_loras or ["anime_lineart_boost.safetensors"],
             "samplers": [
                 "euler_ancestral",
                 "euler",
@@ -345,15 +349,20 @@ async def _run_job_task(
         _update_job(job_id, status="cancelled", finished_at=utc_now())
         await _broadcast("job_update", {"id": job_id, "status": "cancelled"})
     except Exception as exc:
-        err = str(exc)
-        _update_job(job_id, status="failed", error_message=err, finished_at=utc_now())
-        await _broadcast("job_failed", {"id": job_id, "status": "failed", "error_message": err})
+        if job_id in _cancelled_job_ids:
+            _update_job(job_id, status="cancelled", finished_at=utc_now())
+            await _broadcast("job_update", {"id": job_id, "status": "cancelled"})
+        else:
+            err = str(exc)
+            _update_job(job_id, status="failed", error_message=err, finished_at=utc_now())
+            await _broadcast("job_failed", {"id": job_id, "status": "failed", "error_message": err})
     finally:
         if _running_comfy_job_id == job_id:
             _running_comfy_job_id = None
         if acquired and lock is not None and lock.locked():
             lock.release()
         _active_tasks.pop(job_id, None)
+        _cancelled_job_ids.discard(job_id)
 
 
 @router.post("")
@@ -530,8 +539,9 @@ async def cancel_job(job_id: str) -> dict[str, Any]:
         job_engine = row["engine"]
 
     task = _active_tasks.get(job_id)
-    if task and not task.done():
-        task.cancel()
+    _cancelled_job_ids.add(job_id)
+    # Interrupt ComfyUI BEFORE cancelling the running task so _comfy_exec_lock stays held
+    # until /interrupt finishes; otherwise a queued next job could acquire the lock and get killed.
     if job_engine == "comfyui" and _running_comfy_job_id == job_id:
         try:
             settings = get_settings()
@@ -539,6 +549,8 @@ async def cancel_job(job_id: str) -> dict[str, Any]:
             await client.interrupt()
         except Exception:
             pass
+    if task and not task.done():
+        task.cancel()
     _update_job(job_id, status="cancelled", finished_at=utc_now())
     await _broadcast("job_update", {"id": job_id, "status": "cancelled"})
     return {"ok": True, "id": job_id}

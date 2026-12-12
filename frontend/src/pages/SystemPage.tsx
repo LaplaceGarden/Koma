@@ -94,7 +94,7 @@ export function SystemPage({
         comfyui_url: settings.comfyui_url || 'http://127.0.0.1:8188',
         comfyui_output_dir: settings.comfyui_output_dir || '',
         comfyui_root_dir: settings.comfyui_root_dir || '',
-        comfyui_launch_args: settings.comfyui_launch_args ?? '--windows-standalone-build',
+        comfyui_launch_args: settings.comfyui_launch_args ?? '--windows-standalone-build --disable-auto-launch',
         engine_mode: settings.engine_mode || 'auto',
         thumb_cache_max_mb: settings.thumb_cache_max_mb || '256',
       })
@@ -399,7 +399,7 @@ export function SystemPage({
                   type="text"
                   value={settings.comfyui_launch_args ?? ''}
                   onChange={(e) => setSettings((s) => ({ ...s, comfyui_launch_args: e.target.value }))}
-                  placeholder="--windows-standalone-build"
+                  placeholder="--windows-standalone-build --disable-auto-launch"
                   className="input-control w-full px-3 py-1.5 text-xs font-mono"
                 />
               </div>

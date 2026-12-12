@@ -9,6 +9,7 @@ import {
   FlowArrow,
   FloppyDisk,
   Lightning,
+  MagicWand,
   Plus,
   Sparkle,
   StopCircle,
@@ -16,8 +17,10 @@ import {
   X,
 } from '@phosphor-icons/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { api, composePromptString, parseRawPromptToChips } from '../api/client'
+import { api, composePromptString, normalizeLoraKey, parseRawPromptToChips } from '../api/client'
 import { ComfyWorkflowPanel } from '../components/ComfyWorkflowPanel'
+import { LoraInfoCard } from '../components/LoraInfoCard'
+import { LoraProfileModal } from '../components/LoraProfileModal'
 import { ParameterTooltip } from '../components/ParameterTooltip'
 import { PromptRibbon } from '../components/PromptRibbon'
 import { TagPalette } from '../components/TagPalette'
@@ -28,6 +31,7 @@ import type {
   GenerationJob,
   GenerationResourcesResponse,
   LoraItem,
+  LoraProfile,
   ModelArch,
   PromptPreset,
   PromptTag,
@@ -128,6 +132,9 @@ export function StudioPage({
   onNotify,
 }: StudioPageProps) {
   const [resources, setResources] = useState<GenerationResourcesResponse | null>(null)
+  const [loraProfilesList, setLoraProfilesList] = useState<LoraProfile[]>([])
+  const [editingLoraFile, setEditingLoraFile] = useState<string | null>(null)
+  const [scanningLoras, setScanningLoras] = useState(false)
   const [jobs, setJobs] = useState<GenerationJob[]>([])
   const [submitting, setSubmitting] = useState(false)
   const [previewCollapsed, setPreviewCollapsed] = useState<boolean>(() => {
@@ -232,9 +239,14 @@ export function StudioPage({
 
   const loadResourcesAndJobs = useCallback(async () => {
     try {
-      const [resData, jobList] = await Promise.all([api.getGenResources(), api.getJobs(16)])
+      const [resData, jobList, profiles] = await Promise.all([
+        api.getGenResources(),
+        api.getJobs(16),
+        api.getLoraProfiles().catch(() => [] as LoraProfile[]),
+      ])
       setResources(resData)
       setJobs(jobList)
+      setLoraProfilesList(profiles)
       if (resData.engine_mode) {
         setEngineMode(resData.engine_mode)
       }
@@ -457,6 +469,80 @@ export function StudioPage({
     onNotify(`已加载预设「${preset.name}」`, 'success')
   }
 
+  const loraProfilesMap = useMemo(() => {
+    const m = new Map<string, LoraProfile>()
+    for (const p of loraProfilesList) {
+      const key = normalizeLoraKey(p.file_name)
+      m.set(key, p)
+    }
+    return m
+  }, [loraProfilesList])
+
+  const injectPositiveTexts = useCallback(
+    (texts: string[], mode: 'prepend' | 'append') => {
+      const cleaned = texts.map((s) => s.trim()).filter(Boolean)
+      if (!cleaned.length) return
+      if (positiveRawOverride !== null) {
+        setPositiveRawOverride((prev) => {
+          const cur = (prev || '').trim()
+          const parsed = parseRawPromptToChips(cur, tagLookup, 'positive')
+          const seen = new Set(parsed.map((c) => c.text.toLowerCase()))
+          const toAdd = cleaned.filter((t) => !seen.has(t.toLowerCase()))
+          if (!toAdd.length) return prev
+          const addedStr = toAdd.join(', ')
+          if (!cur) return addedStr
+          return mode === 'prepend'
+            ? `${addedStr}, ${cur.replace(/^,\s*/, '')}`
+            : `${cur.replace(/,\s*$/, '')}, ${addedStr}`
+        })
+      } else {
+        setPositiveTags((prev) => {
+          const seen = new Set(prev.map((c) => c.text.toLowerCase()))
+          const newChips: PromptTagChip[] = cleaned
+            .filter((t) => !seen.has(t.toLowerCase()))
+            .map((t) => {
+              const found = tagLookup.get(`positive:${t.toLowerCase()}`) || tagLookup.get(t.toLowerCase())
+              return {
+                text: t,
+                weight: found?.default_weight ?? 1.0,
+                muted: false,
+                label_zh: found?.label_zh,
+                color_token: found?.color_token,
+              }
+            })
+          if (!newChips.length) return prev
+          return mode === 'prepend' ? [...newChips, ...prev] : [...prev, ...newChips]
+        })
+      }
+      onNotify(
+        mode === 'prepend'
+          ? `已将触发词插入正向提示词开头：${cleaned.join(', ')}`
+          : `已追加 ${cleaned.length} 个推荐提示词`,
+        'success',
+      )
+    },
+    [positiveRawOverride, tagLookup, onNotify],
+  )
+
+  const handleScanAllLoras = async () => {
+    setScanningLoras(true)
+    try {
+      const res = await api.autoDetectLoraProfiles({ fetch_civitai: true, overwrite: false })
+      const fresh = await api.getLoraProfiles()
+      setLoraProfilesList(fresh)
+      if (res.detected > 0) {
+        const suffix = res.civitai_circuit_opened ? '（Civitai 连接受限，其余已自动走本地解析）' : ''
+        onNotify(`已自动识别并入库 ${res.detected} 个新 LoRA 档案${suffix}`, 'success')
+      } else {
+        onNotify('本地 LoRA 档案均已最新（点卡片右上角铅笔可单独重新识别或编辑）', 'info')
+      }
+    } catch (err) {
+      onNotify((err as Error).message, 'error')
+    } finally {
+      setScanningLoras(false)
+    }
+  }
+
   const toggleLibraryTag = (tag: PromptTag) => {
     const key = tag.text.toLowerCase()
     const formatted =
@@ -549,14 +635,24 @@ export function StudioPage({
         ? [positiveRawOverride.trim(), naturalPrompt.trim()].filter(Boolean).join(', ')
         : null
     const rawNeg = negativeRawOverride !== null ? negativeRawOverride.trim() : null
+    const activeCustomWf = modelArch === 'custom' ? workflows.find((w) => w.id === selectedWorkflowId) : undefined
+    const effectiveBindings =
+      modelArch === 'custom' ? { ...(activeCustomWf?.bindings || {}), ...workflowBindings } : {}
+    const customUsesCheckpoint =
+      modelArch === 'custom' &&
+      (Boolean(effectiveBindings.checkpoint_node) ||
+        (!effectiveBindings.unet_node && activeCustomWf?.model_arch === 'illustrious'))
+    const hideSplitLoaders = modelArch === 'custom' && overrideWorkflowModel && customUsesCheckpoint
+    const hideCheckpoint = modelArch === 'custom' && overrideWorkflowModel && !customUsesCheckpoint
+
     return {
       engine: engineMode,
       model_arch: modelArch,
-      checkpoint,
-      unet_name: unetName,
-      clip_name: clipName,
+      checkpoint: hideCheckpoint ? '' : checkpoint,
+      unet_name: hideSplitLoaders ? '' : unetName,
+      clip_name: hideSplitLoaders ? '' : clipName,
       clip_type: clipType,
-      vae_name: vaeName,
+      vae_name: hideSplitLoaders ? '' : vaeName,
       loras,
       positive_tags: positiveTags,
       natural_prompt: naturalPrompt,
@@ -600,6 +696,7 @@ export function StudioPage({
       denoise,
       seed,
       batchSize,
+      workflows,
       selectedWorkflowId,
       workflowBindings,
       overrideWorkflowModel,
@@ -657,7 +754,7 @@ export function StudioPage({
 
   // Keyboard shortcut Ctrl+Enter / Cmd+Enter ONLY when Studio tab is active and no modal is open
   useEffect(() => {
-    if (!isActive || showPresetSave || workflowPreview !== null) return
+    if (!isActive || showPresetSave || workflowPreview !== null || editingLoraFile !== null) return
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault()
@@ -666,7 +763,7 @@ export function StudioPage({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [isActive, showPresetSave, workflowPreview, handleGenerate])
+  }, [isActive, showPresetSave, workflowPreview, editingLoraFile, handleGenerate])
 
   const handleSavePreset = async () => {
     if (!presetName.trim()) {
@@ -985,6 +1082,10 @@ export function StudioPage({
             selectedWorkflowId={selectedWorkflowId}
             bindingsOverride={workflowBindings}
             overrideModel={overrideWorkflowModel}
+            loraProfiles={loraProfilesMap}
+            onInjectTriggers={(words) => injectPositiveTexts(words, 'prepend')}
+            onInjectRecommended={(rec) => injectPositiveTexts(rec, 'append')}
+            onEditLoraProfile={(fn) => setEditingLoraFile(fn)}
             onSelectWorkflow={handleSelectSavedWorkflow}
             onChangeBindings={setWorkflowBindings}
             onToggleOverrideModel={setOverrideWorkflowModel}
@@ -1193,10 +1294,13 @@ export function StudioPage({
           {/* Model Files (also shown in custom workflow mode when user enabled model override) */}
           {(modelArch !== 'custom' || overrideWorkflowModel) && (() => {
             const activeCustomWf = modelArch === 'custom' ? workflows.find((w) => w.id === selectedWorkflowId) : undefined
+            const effectiveBindings =
+              modelArch === 'custom' ? { ...(activeCustomWf?.bindings || {}), ...workflowBindings } : {}
             const useCheckpointUi =
               modelArch === 'illustrious' ||
               (modelArch === 'custom' &&
-                Boolean(activeCustomWf?.bindings?.checkpoint_node || activeCustomWf?.model_arch === 'illustrious'))
+                (Boolean(effectiveBindings.checkpoint_node) ||
+                  (!effectiveBindings.unet_node && activeCustomWf?.model_arch === 'illustrious')))
             return (
             <div className="space-y-2.5">
               {useCheckpointUi ? (
@@ -1291,23 +1395,50 @@ export function StudioPage({
               {/* LoRA Stack (built-in pipelines only; custom workflows manage their own LoRA nodes) */}
               {modelArch !== 'custom' && (
               <div className="pt-1 space-y-1.5">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>
                     挂载 LoRA ({loras.length})
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const first = resources?.resources.loras?.[0] || 'character_style.safetensors'
-                      setLoras((prev) => [...prev, { name: first, strength_model: 0.8, strength_clip: 0.8, enabled: true }])
-                    }}
-                    className="text-[11px] inline-flex items-center gap-0.5 font-medium"
-                    style={{ color: 'var(--tok-purple)' }}
-                  >
-                    <Plus size={12} /> 添加 LoRA
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleScanAllLoras}
+                      disabled={scanningLoras}
+                      className="text-[11px] inline-flex items-center gap-0.5 opacity-85 hover:opacity-100"
+                      style={{ color: 'var(--tok-cyan)' }}
+                      title="自动扫描本地 models/loras 新增文件，识别架构与触发词"
+                    >
+                      <MagicWand size={11} />
+                      <span>{scanningLoras ? '识别中...' : '自动识别'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const avail = resources?.resources.loras || []
+                        const preferred =
+                          avail.find((n) => {
+                            const prof = loraProfilesMap.get(normalizeLoraKey(n))
+                            if (!prof) return false
+                            if (modelArch === 'anima' || modelArch === 'anima_turbo') return prof.model_arch === 'anima'
+                            return prof.model_arch === 'illustrious'
+                          }) ||
+                          avail[0] ||
+                          'character_style.safetensors'
+                        const prof = loraProfilesMap.get(normalizeLoraKey(preferred))
+                        const rw = prof?.recommended_weight ?? 0.8
+                        setLoras((prev) => [...prev, { name: preferred, strength_model: rw, strength_clip: rw, enabled: true }])
+                      }}
+                      className="text-[11px] inline-flex items-center gap-0.5 font-medium"
+                      style={{ color: 'var(--tok-purple)' }}
+                    >
+                      <Plus size={12} /> 添加 LoRA
+                    </button>
+                  </div>
                 </div>
-                {loras.map((lora, i) => (
+                {loras.map((lora, i) => {
+                  const normKey = normalizeLoraKey(lora.name)
+                  const prof = loraProfilesMap.get(normKey)
+                  return (
                   <div
                     key={i}
                     className="p-2 rounded border space-y-1.5"
@@ -1323,9 +1454,23 @@ export function StudioPage({
                       />
                       <select
                         value={lora.name}
-                        onChange={(e) =>
-                          setLoras((prev) => prev.map((x, idx) => (idx === i ? { ...x, name: e.target.value } : x)))
-                        }
+                        onChange={(e) => {
+                          const nextName = e.target.value
+                          const nextProf = loraProfilesMap.get(normalizeLoraKey(nextName))
+                          const rw = nextProf?.recommended_weight
+                          setLoras((prev) =>
+                            prev.map((x, idx) =>
+                              idx === i
+                                ? {
+                                    ...x,
+                                    name: nextName,
+                                    strength_model: rw ?? x.strength_model,
+                                    strength_clip: rw ?? x.strength_clip,
+                                  }
+                                : x,
+                            ),
+                          )
+                        }}
                         className="input-control flex-1 px-1.5 py-1 text-[11px] font-mono min-w-0"
                       >
                         {mergeSelectOptions(resources?.resources.loras, lora.name).map((name) => (
@@ -1360,8 +1505,24 @@ export function StudioPage({
                       />
                       <span className="w-8 text-right">{lora.strength_model.toFixed(2)}</span>
                     </div>
+                    <LoraInfoCard
+                      fileName={normKey}
+                      profile={prof}
+                      currentArch={modelArch}
+                      currentWeight={lora.strength_model}
+                      onApplyWeight={(w) =>
+                        setLoras((prev) =>
+                          prev.map((x, idx) => (idx === i ? { ...x, strength_model: w, strength_clip: w } : x)),
+                        )
+                      }
+                      onInjectTriggers={(words) => injectPositiveTexts(words, 'prepend')}
+                      onInjectRecommended={(rec) => injectPositiveTexts(rec, 'append')}
+                      onEdit={(fn) => setEditingLoraFile(fn)}
+                      compact
+                    />
                   </div>
-                ))}
+                  )
+                })}
               </div>
               )}
             </div>
@@ -1699,6 +1860,22 @@ export function StudioPage({
             </pre>
           </div>
         </div>
+      )}
+      {/* LoRA Profile Editor Modal */}
+      {editingLoraFile && (
+        <LoraProfileModal
+          fileName={editingLoraFile}
+          initial={loraProfilesMap.get(normalizeLoraKey(editingLoraFile))}
+          onClose={() => setEditingLoraFile(null)}
+          onSaved={(saved) => {
+            const savedKey = normalizeLoraKey(saved.file_name)
+            setLoraProfilesList((prev) => [
+              saved,
+              ...prev.filter((p) => normalizeLoraKey(p.file_name) !== savedKey),
+            ])
+          }}
+          onNotify={onNotify}
+        />
       )}
     </div>
   )

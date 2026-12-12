@@ -22,7 +22,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "comfyui_url": "http://127.0.0.1:8188",
     "comfyui_output_dir": "",
     "comfyui_root_dir": "",
-    "comfyui_launch_args": "--windows-standalone-build",
+    "comfyui_launch_args": "--windows-standalone-build --disable-auto-launch",
     "thumb_cache_max_mb": "256",
     "thumb_default_width": "400",
     "webp_quality": "92",

@@ -223,3 +223,21 @@ class OptimizeWebpRequest(BaseModel):
 class ExtraModelPathsRequest(BaseModel):
     base_path: str = Field(..., min_length=1)
     include_a1111_style: bool = True
+
+
+# ---------- LoRA Profiles ----------
+
+class LoraProfileUpsert(BaseModel):
+    display_name: str = Field(default="", max_length=120)
+    model_arch: str = Field(default="unknown", max_length=32)
+    recommended_weight: float = Field(default=0.8, ge=-2.0, le=2.0)
+    trigger_words: list[str] = Field(default_factory=list)
+    recommended_tags: list[str] = Field(default_factory=list)
+    notes: str = Field(default="", max_length=600)
+
+
+class LoraAutoDetectRequest(BaseModel):
+    file_name: Optional[str] = None
+    fetch_civitai: bool = True
+    overwrite: bool = False
+    dry_run: bool = False

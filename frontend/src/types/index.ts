@@ -79,6 +79,7 @@ export interface ComfyWorkflow {
     denoise?: number
     model_name?: string
   }
+  detected_loras?: string[]
   has_placeholders?: boolean
   is_builtin: boolean
   use_count: number
@@ -166,6 +167,22 @@ export interface LoraItem {
   strength_model: number
   strength_clip: number
   enabled: boolean
+}
+
+export interface LoraProfile {
+  id: number
+  file_name: string
+  display_name: string
+  model_arch: string
+  recommended_weight: number
+  trigger_words: string[]
+  recommended_tags: string[]
+  notes: string
+  civitai_model_id: number | null
+  sha256: string
+  exists_locally: boolean
+  created_at: string
+  updated_at: string
 }
 
 export interface Artifact {
