@@ -49,8 +49,16 @@ def _find_existing_koma_url(host: str, ports: tuple[int, ...]) -> str | None:
 
 
 def _build_tray_icon() -> Any:
-    """Draw a crisp 64x64 Koma 'KM' badge icon in memory using Pillow."""
+    """Load the anime Frieren tray icon asset (with fallback to drawn KM badge)."""
     from PIL import Image, ImageDraw, ImageFont
+
+    asset_path = BACKEND_DIR / "app" / "assets" / "tray_icon.png"
+    if asset_path.is_file():
+        try:
+            with Image.open(asset_path) as raw:
+                return raw.convert("RGBA").resize((64, 64), Image.Resampling.LANCZOS)
+        except Exception:
+            pass
 
     size = 64
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -171,13 +179,31 @@ def main() -> None:
         except Exception:
             pass
 
+    def on_start_comfy_bg(_icon: Any, _item: Any) -> None:
+        try:
+            from app.comfy_launcher import start_comfyui_background
+
+            start_comfyui_background(already_connected=False)
+        except Exception as exc:
+            print(f"[Koma Tray] Start ComfyUI failed: {exc}")
+
+    def on_stop_comfy_bg(_icon: Any, _item: Any) -> None:
+        try:
+            from app.comfy_launcher import stop_comfyui_background
+
+            stop_comfyui_background()
+        except Exception as exc:
+            print(f"[Koma Tray] Stop ComfyUI failed: {exc}")
+
     def on_quit(icon: Any, _item: Any) -> None:
         server.should_exit = True
         icon.stop()
 
     menu = pystray.Menu(
         pystray.MenuItem(f"打开 Koma 工作台 (:{port})", on_open_koma, default=True),
-        pystray.MenuItem("打开 ComfyUI", on_open_comfy),
+        pystray.MenuItem("打开 ComfyUI 页面", on_open_comfy),
+        pystray.MenuItem("启动 ComfyUI 后台", on_start_comfy_bg),
+        pystray.MenuItem("停止 ComfyUI 后台", on_stop_comfy_bg),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("打开数据目录 (data/)", on_open_data_dir),
         pystray.MenuItem("查看运行日志", on_open_log),
@@ -185,13 +211,16 @@ def main() -> None:
         pystray.MenuItem("退出 Koma", on_quit),
     )
 
+    def _on_tray_ready(ic: Any) -> None:
+        ic.visible = True
+
     icon = pystray.Icon(
         name="koma_workbench",
         icon=_build_tray_icon(),
         title=f"Koma 工作台 ({url})",
         menu=menu,
     )
-    icon.run()
+    icon.run(setup=_on_tray_ready)
 
     # Wait briefly for uvicorn graceful shutdown
     server_thread.join(timeout=3.0)

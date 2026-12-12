@@ -1,4 +1,5 @@
 import {
+  ArrowCounterClockwise,
   ArrowLeft,
   ArrowRight,
   ArrowsIn,
@@ -80,6 +81,7 @@ export function LightboxModal({
   const [extractCatId, setExtractCatId] = useState<number>(categories[0]?.id ?? 1)
   const [extractPolarity, setExtractPolarity] = useState<'positive' | 'negative'>('positive')
   const [savingMeta, setSavingMeta] = useState(false)
+  const [deleting, setDeleting] = useState(false)
   const [copiedField, setCopiedField] = useState<string | null>(null)
   const modalRootRef = useRef<HTMLDivElement | null>(null)
   const prevOpenRef = useRef(false)
@@ -301,18 +303,40 @@ export function LightboxModal({
     }
   }
 
-  const handleDelete = async (permanent: boolean) => {
-    if (!detail) return
-    if (permanent && !window.confirm('确认永久删除该原图文件？此操作不可撤销。')) return
+  const handleMoveToTrash = async () => {
+    if (!detail || deleting) return
+    if (!window.confirm('确定将这张图片移入回收站吗？')) return
+    setDeleting(true)
     try {
-      await api.deleteArtifact(detail.id, permanent)
-      onDeleted(detail.id)
-      onNotify(permanent ? '已永久删除文件' : '已移入回收站', 'info')
-      if (nextArt) onNavigate(nextArt.id)
-      else if (prevArt) onNavigate(prevArt.id)
+      const targetId = detail.id
+      const fallbackNext = nextArt && nextArt.id !== targetId ? nextArt : prevArt && prevArt.id !== targetId ? prevArt : null
+      await api.deleteArtifact(targetId, false)
+      onDeleted(targetId)
+      onNotify('已移入回收站', 'info')
+      if (fallbackNext) onNavigate(fallbackNext.id)
       else onClose()
     } catch (err) {
       onNotify((err as Error).message, 'error')
+    } finally {
+      setDeleting(false)
+    }
+  }
+
+  const handleRestore = async () => {
+    if (!detail || deleting) return
+    setDeleting(true)
+    try {
+      const targetId = detail.id
+      const fallbackNext = nextArt && nextArt.id !== targetId ? nextArt : prevArt && prevArt.id !== targetId ? prevArt : null
+      await api.restoreArtifact(targetId)
+      onDeleted(targetId)
+      onNotify('已从回收站还原', 'success')
+      if (fallbackNext) onNavigate(fallbackNext.id)
+      else onClose()
+    } catch (err) {
+      onNotify((err as Error).message, 'error')
+    } finally {
+      setDeleting(false)
     }
   }
 
@@ -582,14 +606,27 @@ export function LightboxModal({
                     style={{ color: detail.is_favorite ? 'var(--tok-pink)' : 'var(--text-muted)' }}
                   />
                 </button>
-                <button
-                  type="button"
-                  onClick={() => handleDelete(detail.is_trashed)}
-                  className="btn-danger p-2"
-                  title={detail.is_trashed ? '永久删除文件' : '移入回收站'}
-                >
-                  <Trash size={16} />
-                </button>
+                {detail.is_trashed ? (
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={handleRestore}
+                    className="btn-secondary p-2 disabled:opacity-50"
+                    title="从回收站还原"
+                  >
+                    <ArrowCounterClockwise size={16} />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={handleMoveToTrash}
+                    className="btn-danger p-2 disabled:opacity-50"
+                    title="移入回收站"
+                  >
+                    <Trash size={16} />
+                  </button>
+                )}
               </div>
 
               {/* Rating & Album */}

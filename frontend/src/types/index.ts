@@ -283,6 +283,12 @@ export interface SystemStatus {
     connected: boolean
     url: string
     error?: string
+    starting?: boolean
+    managed?: boolean
+    pid?: number | null
+    can_launch?: boolean
+    resolved_root?: string
+    last_error?: string
   }
   engine_mode: EngineMode
   active_engine: 'comfyui' | 'sandbox'

@@ -111,6 +111,46 @@ def compose_prompt_string(
     return tag_str or nat
 
 
+def _collect_active_nodes(prompt_graph: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """
+    Trace upstream from SaveImage nodes while respecting ComfySwitchNode (`switch` bool).
+    Prevents bypassed img2img branches (e.g. denoise=0.55) from overwriting active T2I KSampler params.
+    """
+    saves = [
+        str(k)
+        for k, v in prompt_graph.items()
+        if isinstance(v, dict) and str(v.get("class_type", "")).startswith("SaveImage")
+    ]
+    if not saves:
+        return [(str(k), v) for k, v in prompt_graph.items() if isinstance(v, dict)]
+
+    visited: set[str] = set()
+    ordered: list[tuple[str, dict[str, Any]]] = []
+
+    def visit(nid: str) -> None:
+        if nid in visited:
+            return
+        node = prompt_graph.get(nid)
+        if not isinstance(node, dict):
+            return
+        visited.add(nid)
+        inputs = node.get("inputs") or {}
+        if node.get("class_type") == "ComfySwitchNode" and isinstance(inputs.get("switch"), bool):
+            branch_vals = [inputs.get("on_true" if inputs["switch"] else "on_false")]
+        else:
+            branch_vals = list(inputs.values())
+        for val in branch_vals:
+            if isinstance(val, list) and len(val) >= 1 and isinstance(val[0], (str, int)):
+                child_id = str(val[0])
+                if child_id in prompt_graph:
+                    visit(child_id)
+        ordered.append((nid, node))
+
+    for sid in saves:
+        visit(sid)
+    return ordered if ordered else [(str(k), v) for k, v in prompt_graph.items() if isinstance(v, dict)]
+
+
 def _extract_comfyui_graph(prompt_graph: dict[str, Any]) -> dict[str, Any]:
     """Extract generation parameters from a ComfyUI API prompt JSON graph."""
     out: dict[str, Any] = {
@@ -166,7 +206,7 @@ def _extract_comfyui_graph(prompt_graph: dict[str, Any]) -> dict[str, Any]:
     clip_texts: list[str] = []
     has_unet_loader = False
 
-    for _nid, node in prompt_graph.items():
+    for _nid, node in _collect_active_nodes(prompt_graph):
         if not isinstance(node, dict):
             continue
         cls = str(node.get("class_type", ""))

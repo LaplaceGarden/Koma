@@ -1,0 +1,306 @@
+from __future__ import annotations
+
+import os
+import shlex
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from .config import DATA_DIR, ensure_dirs
+from .db import get_settings
+
+_lock = threading.RLock()
+_managed_proc: subprocess.Popen[Any] | None = None
+_started_at: float | None = None
+_last_error: str = ""
+_log_file_handle: Any = None
+
+COMFY_LOG_PATH = DATA_DIR / "comfyui-bg.log"
+
+
+def _is_portable_root(root: Path) -> bool:
+    return (root / "python_embeded" / "python.exe").is_file() and (root / "ComfyUI" / "main.py").is_file()
+
+
+def _find_venv_python(root: Path) -> Path | None:
+    for rel in (
+        Path(".venv") / "Scripts" / "python.exe",
+        Path("venv") / "Scripts" / "python.exe",
+        Path(".venv") / "bin" / "python",
+        Path("venv") / "bin" / "python",
+    ):
+        cand = root / rel
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _is_standard_root(root: Path) -> bool:
+    return (root / "main.py").is_file() and (
+        _find_venv_python(root) is not None or (root.parent / "python_embeded" / "python.exe").is_file()
+    )
+
+
+def resolve_comfyui_root(settings: dict[str, str] | None = None) -> Path | None:
+    """Resolve ComfyUI portable or standard root directory from explicit setting or inferred paths."""
+    cfg = settings if settings is not None else get_settings()
+    candidates: list[Path] = []
+
+    explicit = (cfg.get("comfyui_root_dir") or "").strip()
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+
+    # Infer from comfyui_output_dir or shared_models_root (e.g. .../ComfyUI_windows_portable/ComfyUI/output)
+    for key in ("comfyui_output_dir", "shared_models_root"):
+        raw = (cfg.get(key) or "").strip()
+        if not raw:
+            continue
+        p = Path(raw).expanduser()
+        for ancestor in (p, p.parent, p.parent.parent, p.parent.parent.parent):
+            if ancestor and ancestor not in candidates:
+                candidates.append(ancestor)
+
+    for cand in candidates:
+        try:
+            if not cand.exists() or not cand.is_dir():
+                continue
+            if _is_portable_root(cand):
+                return cand.resolve()
+            if _is_standard_root(cand):
+                # If user pointed at .../ComfyUI_windows_portable/ComfyUI, normalize to portable root
+                if _is_portable_root(cand.parent):
+                    return cand.parent.resolve()
+                return cand.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def _build_launch_command(root: Path, settings: dict[str, str]) -> tuple[list[str], Path]:
+    """Return (argv, cwd) for launching ComfyUI headless in the background."""
+    extra_raw = (settings.get("comfyui_launch_args") or "").strip()
+    extra_args: list[str] = []
+    if extra_raw:
+        try:
+            extra_args = shlex.split(extra_raw, posix=(os.name != "nt"))
+        except ValueError:
+            extra_args = extra_raw.split()
+
+    if _is_portable_root(root):
+        python_exe = root / "python_embeded" / "python.exe"
+        main_py = root / "ComfyUI" / "main.py"
+        argv = [str(python_exe), "-s", str(main_py)]
+        cwd = root
+        if "--windows-standalone-build" not in extra_args and os.name == "nt":
+            argv.append("--windows-standalone-build")
+    else:
+        venv_py = _find_venv_python(root)
+        if venv_py is None:
+            raise RuntimeError(f"未在 {root} 找到可用的 Python 环境（python_embeded 或 .venv/venv）")
+        main_py = root / "main.py"
+        if not main_py.is_file():
+            raise RuntimeError(f"未在 {root} 找到 ComfyUI 入口文件 main.py")
+        argv = [str(venv_py), str(main_py)]
+        cwd = root
+
+    argv.extend(extra_args)
+
+    # Sync --port with configured comfyui_url if user didn't explicitly specify --port
+    if "--port" not in argv:
+        parsed = urlparse((settings.get("comfyui_url") or "http://127.0.0.1:8188").strip())
+        if parsed.port and parsed.port != 8188:
+            argv.extend(["--port", str(parsed.port)])
+
+    return argv, cwd
+
+
+def _cleanup_finished_proc_locked() -> None:
+    global _managed_proc, _last_error, _log_file_handle
+    if _managed_proc is None:
+        return
+    ret = _managed_proc.poll()
+    if ret is not None:
+        if ret != 0:
+            _last_error = f"ComfyUI 进程异常退出（退出码 {ret}），请查看后台日志。"
+        _managed_proc = None
+        if _log_file_handle is not None:
+            try:
+                _log_file_handle.close()
+            except Exception:
+                pass
+            _log_file_handle = None
+
+
+def get_launcher_status(connected: bool, settings: dict[str, str] | None = None) -> dict[str, Any]:
+    cfg = settings if settings is not None else get_settings()
+    root = resolve_comfyui_root(cfg)
+    with _lock:
+        _cleanup_finished_proc_locked()
+        alive = _managed_proc is not None and _managed_proc.poll() is None
+        pid = int(_managed_proc.pid) if alive and _managed_proc is not None else None
+        # Process is alive and ComfyUI HTTP endpoint isn't ready yet -> starting
+        starting = alive and not connected
+        return {
+            "configured": root is not None,
+            "resolved_root": str(root) if root is not None else "",
+            "managed": alive,
+            "pid": pid,
+            "starting": starting,
+            "log_path": str(COMFY_LOG_PATH),
+            "last_error": "" if connected else _last_error,
+        }
+
+
+def start_comfyui_background(already_connected: bool = False) -> dict[str, Any]:
+    global _managed_proc, _started_at, _last_error, _log_file_handle
+    settings = get_settings()
+    root = resolve_comfyui_root(settings)
+
+    with _lock:
+        _cleanup_finished_proc_locked()
+        if already_connected:
+            _last_error = ""
+            alive = _managed_proc is not None and _managed_proc.poll() is None
+            return {
+                "ok": True,
+                "already_running": True,
+                "starting": False,
+                "managed": alive,
+                "pid": int(_managed_proc.pid) if alive and _managed_proc else None,
+                "resolved_root": str(root) if root else "",
+                "log_path": str(COMFY_LOG_PATH),
+                "message": "ComfyUI 已经在运行中",
+            }
+
+        if _managed_proc is not None and _managed_proc.poll() is None:
+            return {
+                "ok": True,
+                "already_running": False,
+                "starting": True,
+                "managed": True,
+                "pid": int(_managed_proc.pid),
+                "resolved_root": str(root) if root else "",
+                "log_path": str(COMFY_LOG_PATH),
+                "message": "ComfyUI 后台正在启动中，请稍候…",
+            }
+
+        if root is None:
+            raise RuntimeError(
+                "未自动检测到 ComfyUI 安装目录，请前往「引擎与存储」填写 ComfyUI 安装根目录（例如 C:\\AI\\...\\ComfyUI_windows_portable）。"
+            )
+
+        argv, cwd = _build_launch_command(root, settings)
+        ensure_dirs()
+        if _log_file_handle is not None:
+            try:
+                _log_file_handle.close()
+            except Exception:
+                pass
+            _log_file_handle = None
+
+        log_f = COMFY_LOG_PATH.open("w", encoding="utf-8", errors="replace", buffering=1)
+        log_f.write(f"[Koma Launcher] Starting ComfyUI at {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+        log_f.write(f"[Koma Launcher] CWD: {cwd}\n")
+        log_f.write(f"[Koma Launcher] CMD: {' '.join(argv)}\n\n")
+        log_f.flush()
+
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(cwd),
+            "stdout": log_f,
+            "stderr": subprocess.STDOUT,
+            "stdin": subprocess.DEVNULL,
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            # Hide console window cleanly on Windows and isolate process group
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+            )
+            popen_kwargs["creationflags"] = creationflags
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        try:
+            proc = subprocess.Popen(argv, **popen_kwargs)
+        except Exception as exc:
+            log_f.close()
+            _last_error = f"启动失败: {exc}"
+            raise RuntimeError(_last_error) from exc
+
+        _managed_proc = proc
+        _started_at = time.time()
+        _last_error = ""
+        _log_file_handle = log_f
+
+        return {
+            "ok": True,
+            "already_running": False,
+            "starting": True,
+            "managed": True,
+            "pid": int(proc.pid),
+            "resolved_root": str(root),
+            "log_path": str(COMFY_LOG_PATH),
+            "message": "已在后台启动 ComfyUI，通常需要 10~30 秒完成初始化",
+        }
+
+
+def stop_comfyui_background() -> dict[str, Any]:
+    global _managed_proc, _last_error, _log_file_handle
+    with _lock:
+        _cleanup_finished_proc_locked()
+        if _managed_proc is None:
+            return {
+                "ok": True,
+                "stopped": False,
+                "message": "当前没有由 Koma 启动的 ComfyUI 后台进程",
+            }
+        pid = int(_managed_proc.pid)
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                    timeout=10,
+                    check=False,
+                )
+            else:
+                _managed_proc.terminate()
+                try:
+                    _managed_proc.wait(timeout=6)
+                except subprocess.TimeoutExpired:
+                    _managed_proc.kill()
+        except Exception as exc:
+            raise RuntimeError(f"停止 ComfyUI 后台进程失败: {exc}") from exc
+        finally:
+            _managed_proc = None
+            _last_error = ""
+            if _log_file_handle is not None:
+                try:
+                    _log_file_handle.close()
+                except Exception:
+                    pass
+                _log_file_handle = None
+
+        return {
+            "ok": True,
+            "stopped": True,
+            "pid": pid,
+            "message": f"已停止 ComfyUI 后台进程 (PID {pid})",
+        }
+
+
+def read_comfyui_log(tail_lines: int = 80) -> dict[str, Any]:
+    if not COMFY_LOG_PATH.exists():
+        return {"exists": False, "path": str(COMFY_LOG_PATH), "content": ""}
+    try:
+        lines = COMFY_LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
+        tail = "\n".join(lines[-max(10, min(tail_lines, 400)):])
+        return {"exists": True, "path": str(COMFY_LOG_PATH), "content": tail}
+    except OSError as exc:
+        return {"exists": False, "path": str(COMFY_LOG_PATH), "content": f"读取日志失败: {exc}"}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, parseRawPromptToChips } from './api/client'
 import { LightboxModal } from './components/LightboxModal'
 import { TopBar } from './components/TopBar'
@@ -35,6 +35,9 @@ export default function App() {
   const [albums, setAlbums] = useState<Album[]>([])
   const [status, setStatus] = useState<SystemStatus | null>(null)
   const [freeingVram, setFreeingVram] = useState(false)
+  const [startingComfy, setStartingComfy] = useState(false)
+  const [stoppingComfy, setStoppingComfy] = useState(false)
+  const awaitingComfyReadyRef = useRef(false)
 
   // Cross-tab bridges
   const [studioDraft, setStudioDraft] = useState<StudioDraftPayload | null>(null)
@@ -88,10 +91,22 @@ export default function App() {
     try {
       const st = await api.getSystemStatus()
       setStatus(st)
+      if (awaitingComfyReadyRef.current) {
+        if (st.comfyui.connected) {
+          awaitingComfyReadyRef.current = false
+          setStartingComfy(false)
+          setResourcesRefreshSignal((n) => n + 1)
+          push('ComfyUI 后台已就绪，已自动切换至 GPU 推理模式', 'success')
+        } else if (!st.comfyui.starting && st.comfyui.last_error) {
+          awaitingComfyReadyRef.current = false
+          setStartingComfy(false)
+          push(st.comfyui.last_error, 'error')
+        }
+      }
     } catch {
       // ignore
     }
-  }, [])
+  }, [push])
 
   useEffect(() => {
     loadTagData()
@@ -102,6 +117,16 @@ export default function App() {
     }, 12000)
     return () => window.clearInterval(timer)
   }, [loadTagData, loadWorkflows, loadStatus])
+
+  // Poll faster (every 2s) while ComfyUI background process is booting up
+  const isComfyBooting = startingComfy || Boolean(status?.comfyui.starting)
+  useEffect(() => {
+    if (!isComfyBooting) return
+    const fastTimer = window.setInterval(() => {
+      loadStatus()
+    }, 2000)
+    return () => window.clearInterval(fastTimer)
+  }, [isComfyBooting, loadStatus])
 
   const handleRefreshSystemAndGallery = useCallback(() => {
     loadStatus()
@@ -118,6 +143,43 @@ export default function App() {
       push((err as Error).message, 'error')
     } finally {
       setFreeingVram(false)
+    }
+  }
+
+  const handleStartComfy = async () => {
+    setStartingComfy(true)
+    try {
+      const res = await api.startComfyUi()
+      if (res.already_running) {
+        setStartingComfy(false)
+        awaitingComfyReadyRef.current = false
+        push('ComfyUI 已经在运行中', 'info')
+        loadStatus()
+        setResourcesRefreshSignal((n) => n + 1)
+      } else {
+        awaitingComfyReadyRef.current = true
+        push(res.message || '已在后台启动 ComfyUI，正在等待服务就绪…', 'info')
+        loadStatus()
+      }
+    } catch (err) {
+      setStartingComfy(false)
+      awaitingComfyReadyRef.current = false
+      push((err as Error).message, 'error')
+    }
+  }
+
+  const handleStopComfy = async () => {
+    setStoppingComfy(true)
+    try {
+      const res = await api.stopComfyUi()
+      awaitingComfyReadyRef.current = false
+      setStartingComfy(false)
+      push(res.message || '已停止 ComfyUI 后台进程', 'info')
+      loadStatus()
+    } catch (err) {
+      push((err as Error).message, 'error')
+    } finally {
+      setStoppingComfy(false)
     }
   }
 
@@ -149,7 +211,8 @@ export default function App() {
       height: art.height > 0 ? art.height : undefined,
       sampler: art.sampler || undefined,
       scheduler: art.scheduler || undefined,
-      denoise: art.denoise ?? undefined,
+      // Studio is Text-to-Image (EmptyLatentImage); always use denoise=1.0 so bypassed/I2I denoise<1 never washes out T2I
+      denoise: 1.0,
       seed: art.seed && /^-?\d+$/.test(art.seed.trim()) ? art.seed.trim() : '-1',
       loras: art.loras?.length
         ? art.loras.map((l) => ({
@@ -224,6 +287,10 @@ export default function App() {
         status={status}
         freeingVram={freeingVram}
         onFreeVram={handleFreeVram}
+        startingComfy={startingComfy}
+        stoppingComfy={stoppingComfy}
+        onStartComfy={handleStartComfy}
+        onStopComfy={handleStopComfy}
       />
 
       <main className="flex-1 min-h-0 overflow-hidden">
@@ -291,6 +358,10 @@ export default function App() {
             }}
             onFreeVram={handleFreeVram}
             freeingVram={freeingVram}
+            startingComfy={startingComfy}
+            stoppingComfy={stoppingComfy}
+            onStartComfy={handleStartComfy}
+            onStopComfy={handleStopComfy}
             onNotify={push}
           />
         )}
@@ -325,8 +396,10 @@ export default function App() {
           setLightboxList((prev) => prev.map((x) => (x.id === art.id ? { ...x, ...art } : x)))
           loadTagData()
         }}
-        onDeleted={() => {
+        onDeleted={(deletedId) => {
+          setLightboxList((prev) => prev.filter((x) => x.id !== deletedId))
           setGalleryRefreshSignal((n) => n + 1)
+          setResourcesRefreshSignal((n) => n + 1)
           loadStatus()
         }}
         onReuseInStudio={handleReuseArtifactInStudio}

@@ -21,6 +21,8 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "engine_mode": "auto",  # "auto" | "comfyui" | "sandbox"
     "comfyui_url": "http://127.0.0.1:8188",
     "comfyui_output_dir": "",
+    "comfyui_root_dir": "",
+    "comfyui_launch_args": "--windows-standalone-build",
     "thumb_cache_max_mb": "256",
     "thumb_default_width": "400",
     "webp_quality": "92",
@@ -28,7 +30,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "auto_scan_on_start": "true",
     "shared_models_root": "D:\\AI-Models",
     "default_arch": "illustrious",
-    "default_clip_type": "qwen_image",
+    "default_clip_type": "stable_diffusion",
     # User UI Preferences (synced across sessions)
     "ui_theme": "monokai",
     "ui_dark_theme": "monokai",

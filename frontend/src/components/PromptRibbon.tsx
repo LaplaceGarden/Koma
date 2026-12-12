@@ -62,6 +62,8 @@ export function PromptRibbon({
   const [suggestions, setSuggestions] = useState<DictSuggestion[]>([])
   const [activeSugIdx, setActiveSugIdx] = useState(-1)
   const [dropdownOpen, setDropdownOpen] = useState(false)
+  const [dragIndex, setDragIndex] = useState<number | null>(null)
+  const [dragOverIndex, setDragOverIndex] = useState<number | null>(null)
   const searchReqRef = useRef(0)
   const rawSnapshotRef = useRef<Map<string, PromptTagChip>>(new Map())
 
@@ -271,6 +273,16 @@ export function PromptRibbon({
     onChange(next)
   }
 
+  const reorderChip = (fromIdx: number, toIdx: number) => {
+    if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || fromIdx >= chips.length || toIdx >= chips.length) {
+      return
+    }
+    const next = [...chips]
+    const [moved] = next.splice(fromIdx, 1)
+    next.splice(toIdx, 0, moved)
+    onChange(next)
+  }
+
   const removeChip = (idx: number) => {
     onChange(chips.filter((_, i) => i !== idx))
   }
@@ -397,34 +409,71 @@ export function PromptRibbon({
             const tok = chip.color_token || libMatch?.color_token || fallbackColor
             const zh = chip.label_zh || libMatch?.label_zh
             const hasWeight = Math.abs(chip.weight - 1.0) >= 0.01
+            const isDragging = dragIndex === idx
+            const isDropTarget = dragIndex !== null && dragOverIndex === idx && dragIndex !== idx
+            const dropEdgeShadow = isDropTarget
+              ? dragIndex > idx
+                ? 'inset 2.5px 0 0 var(--tok-green)'
+                : 'inset -2.5px 0 0 var(--tok-green)'
+              : undefined
 
             return (
               <div
                 key={`${chip.text}-${idx}`}
+                draggable
+                onDragStart={(e) => {
+                  setDragIndex(idx)
+                  setDragOverIndex(idx)
+                  e.dataTransfer.effectAllowed = 'move'
+                  try {
+                    e.dataTransfer.setData('text/plain', String(idx))
+                  } catch {
+                    // ignore
+                  }
+                }}
+                onDragOver={(e) => {
+                  if (dragIndex === null) return
+                  e.preventDefault()
+                  e.dataTransfer.dropEffect = 'move'
+                  if (dragOverIndex !== idx) setDragOverIndex(idx)
+                }}
+                onDrop={(e) => {
+                  if (dragIndex === null) return
+                  e.preventDefault()
+                  reorderChip(dragIndex, idx)
+                  setDragIndex(null)
+                  setDragOverIndex(null)
+                }}
+                onDragEnd={() => {
+                  setDragIndex(null)
+                  setDragOverIndex(null)
+                }}
                 onContextMenu={(e) => {
                   e.preventDefault()
                   removeChip(idx)
                 }}
-                className={`group relative tok-pill ${COLOR_CLASS[tok] || 'tok-cyan'} inline-flex items-center gap-1 rounded px-2 py-1 text-xs`}
-                style={
-                  chip.muted
+                className={`group relative tok-pill ${COLOR_CLASS[tok] || 'tok-cyan'} inline-flex items-center gap-1 rounded px-2 py-1 text-xs cursor-grab active:cursor-grabbing select-none`}
+                style={{
+                  ...(chip.muted
                     ? {
                         borderStyle: 'dashed',
                         backgroundColor: 'color-mix(in srgb, var(--pill-color) 6%, transparent)',
                       }
-                    : undefined
-                }
+                    : undefined),
+                  opacity: isDragging ? 0.4 : undefined,
+                  boxShadow: dropEdgeShadow,
+                }}
               >
                 {/* Mute / Unmute toggle */}
                 <button
                   type="button"
                   onClick={() => toggleMute(idx)}
-                  className="inline-flex items-center gap-1 text-left focus:outline-none transition-opacity"
+                  className="inline-flex items-center gap-1 text-left focus:outline-none transition-opacity cursor-grab active:cursor-grabbing"
                   style={{ opacity: chip.muted ? 0.42 : 1 }}
                   title={
                     chip.muted
-                      ? '左键重新启用 · 右键直接移除'
-                      : '左键临时禁用（方便对比） · 右键直接移除'
+                      ? '左键重新启用 · 拖拽调整顺序 · 右键直接移除'
+                      : '左键临时禁用 · 拖拽调整顺序 · 右键直接移除'
                   }
                 >
                   <span

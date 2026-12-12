@@ -1,6 +1,8 @@
 import {
   ArrowsClockwise,
   BookmarkSimple,
+  CaretDown,
+  CaretRight,
   Code,
   DiceFive,
   Eye,
@@ -128,6 +130,25 @@ export function StudioPage({
   const [resources, setResources] = useState<GenerationResourcesResponse | null>(null)
   const [jobs, setJobs] = useState<GenerationJob[]>([])
   const [submitting, setSubmitting] = useState(false)
+  const [previewCollapsed, setPreviewCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('koma-studio-preview-collapsed') === 'true'
+    } catch {
+      return false
+    }
+  })
+
+  const togglePreviewCollapsed = () => {
+    setPreviewCollapsed((prev) => {
+      const next = !prev
+      try {
+        localStorage.setItem('koma-studio-preview-collapsed', String(next))
+      } catch {
+        // ignore
+      }
+      return next
+    })
+  }
 
   // Generation State
   const [engineMode, setEngineMode] = useState<EngineMode>('auto')
@@ -135,7 +156,7 @@ export function StudioPage({
   const [checkpoint, setCheckpoint] = useState('illustriousXL_v10.safetensors')
   const [unetName, setUnetName] = useState('anima_aesthetic_v1.safetensors')
   const [clipName, setClipName] = useState('qwen_3_06b_base.safetensors')
-  const [clipType, setClipType] = useState('qwen_image')
+  const [clipType, setClipType] = useState('stable_diffusion')
   const [vaeName, setVaeName] = useState('qwen_image_vae.safetensors')
   const [loras, setLoras] = useState<LoraItem[]>([])
   const [selectedWorkflowId, setSelectedWorkflowId] = useState<number | null>(null)
@@ -973,10 +994,32 @@ export function StudioPage({
         )}
 
         {/* Live Output Stage & Recent Filmstrip */}
-        <div className="surface-card p-3 flex flex-col gap-3 flex-1 min-h-[260px]">
+        <div
+          className={`surface-card p-3 flex flex-col gap-3 ${previewCollapsed ? 'shrink-0' : 'flex-1 min-h-[260px]'}`}
+        >
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-semibold">实时预览与近期生成</span>
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={togglePreviewCollapsed}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold hover:opacity-80 focus:outline-none"
+                title={previewCollapsed ? '展开实时预览与近期生成' : '折叠实时预览与近期生成'}
+              >
+                {previewCollapsed ? (
+                  <CaretRight size={14} style={{ color: 'var(--text-muted)' }} />
+                ) : (
+                  <CaretDown size={14} style={{ color: 'var(--text-muted)' }} />
+                )}
+                <span>实时预览与近期生成</span>
+              </button>
+              {previewCollapsed && latestImages.length > 0 && (
+                <span
+                  className="px-1.5 py-0.2 rounded font-mono text-[11px]"
+                  style={{ backgroundColor: 'var(--bg-input)', color: 'var(--text-muted)' }}
+                >
+                  {latestImages.length} 张
+                </span>
+              )}
               {activeJob && (
                 <span
                   className="px-2 py-0.5 rounded font-mono text-[11px] inline-flex items-center gap-1.5"
@@ -993,7 +1036,7 @@ export function StudioPage({
                 </span>
               )}
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5 shrink-0">
               {activeJob && (
                 <button
                   type="button"
@@ -1025,6 +1068,15 @@ export function StudioPage({
                 <Code size={13} />
                 <span>工作流 JSON</span>
               </button>
+              <button
+                type="button"
+                onClick={togglePreviewCollapsed}
+                className="btn-secondary px-2 py-1 text-[11px] inline-flex items-center gap-1"
+                title={previewCollapsed ? '展开实时预览与近期生成' : '折叠实时预览与近期生成'}
+              >
+                {previewCollapsed ? <CaretRight size={12} /> : <CaretDown size={12} />}
+                <span>{previewCollapsed ? '展开' : '折叠'}</span>
+              </button>
             </div>
           </div>
 
@@ -1042,68 +1094,69 @@ export function StudioPage({
           )}
 
           {/* Featured Preview + Strip */}
-          {latestCompletedJob && latestCompletedJob.artifacts && latestCompletedJob.artifacts.length > 0 ? (
-            <div className="grid grid-cols-1 sm:grid-cols-[200px_1fr] gap-3 items-start">
-              <div
-                className="rounded-lg border overflow-hidden cursor-pointer group relative"
-                style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border)' }}
-                onClick={() => onOpenArtifact(latestCompletedJob.artifacts![0].id)}
-              >
-                <img
-                  src={latestCompletedJob.artifacts[0].thumb_url}
-                  alt={latestCompletedJob.artifacts[0].file_name}
-                  className="w-full h-56 object-cover transition-transform duration-200 group-hover:scale-[1.02]"
-                />
+          {!previewCollapsed &&
+            (latestCompletedJob && latestCompletedJob.artifacts && latestCompletedJob.artifacts.length > 0 ? (
+              <div className="grid grid-cols-1 sm:grid-cols-[200px_1fr] gap-3 items-start">
                 <div
-                  className="absolute bottom-0 inset-x-0 px-2 py-1.5 text-[10px] font-mono flex items-center justify-between"
-                  style={{ backgroundColor: 'rgba(18, 19, 15, 0.78)', color: '#f8f8f2' }}
+                  className="rounded-lg border overflow-hidden cursor-pointer group relative"
+                  style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border)' }}
+                  onClick={() => onOpenArtifact(latestCompletedJob.artifacts![0].id)}
                 >
-                  <span>Seed {latestCompletedJob.artifacts[0].seed || '--'}</span>
-                  <span className="inline-flex items-center gap-1">
-                    <Eye size={12} /> 详情
-                  </span>
+                  <img
+                    src={latestCompletedJob.artifacts[0].thumb_url}
+                    alt={latestCompletedJob.artifacts[0].file_name}
+                    className="w-full h-56 object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+                  />
+                  <div
+                    className="absolute bottom-0 inset-x-0 px-2 py-1.5 text-[10px] font-mono flex items-center justify-between"
+                    style={{ backgroundColor: 'rgba(18, 19, 15, 0.78)', color: '#f8f8f2' }}
+                  >
+                    <span>Seed {latestCompletedJob.artifacts[0].seed || '--'}</span>
+                    <span className="inline-flex items-center gap-1">
+                      <Eye size={12} /> 详情
+                    </span>
+                  </div>
                 </div>
-              </div>
 
-              <div className="space-y-2 min-w-0">
-                <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  <span>最近生成记录（点击放大并查看元数据）</span>
-                  <span className="font-mono">{latestImages.length} 张</span>
-                </div>
-                <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2">
-                  {latestImages.map((art) => (
-                    <button
-                      key={art.id}
-                      type="button"
-                      onClick={() => onOpenArtifact(art.id)}
-                      className="rounded border overflow-hidden aspect-[3/4] group relative focus:outline-none"
-                      style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
-                      title={`${art.file_name} | Seed: ${art.seed}`}
-                    >
-                      <img
-                        src={art.thumb_url}
-                        alt={art.file_name}
-                        loading="lazy"
-                        decoding="async"
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform"
-                      />
-                    </button>
-                  ))}
+                <div className="space-y-2 min-w-0">
+                  <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    <span>最近生成记录（点击放大并查看元数据）</span>
+                    <span className="font-mono">{latestImages.length} 张</span>
+                  </div>
+                  <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2">
+                    {latestImages.map((art) => (
+                      <button
+                        key={art.id}
+                        type="button"
+                        onClick={() => onOpenArtifact(art.id)}
+                        className="rounded border overflow-hidden aspect-[3/4] group relative focus:outline-none"
+                        style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
+                        title={`${art.file_name} | Seed: ${art.seed}`}
+                      >
+                        <img
+                          src={art.thumb_url}
+                          alt={art.file_name}
+                          loading="lazy"
+                          decoding="async"
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                        />
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
-            </div>
-          ) : (
-            <div
-              className="flex-1 rounded-lg border border-dashed flex flex-col items-center justify-center text-center p-6 gap-2"
-              style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-input)' }}
-            >
-              <Sparkle size={26} weight="duotone" style={{ color: 'var(--tok-green)' }} />
-              <div className="text-xs font-medium">配置好标签与参数后，点击右侧「立即生成」开始出图</div>
-              <div className="text-[11px] max-w-md" style={{ color: 'var(--text-muted)' }}>
-                本地已运行 ComfyUI 时将自动调用 GPU 真实出图；未启动 ComfyUI 时默认走零显存 Sandbox 演示引擎，方便随时验证提示词与产物管理流程。
+            ) : (
+              <div
+                className="flex-1 rounded-lg border border-dashed flex flex-col items-center justify-center text-center p-6 gap-2"
+                style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-input)' }}
+              >
+                <Sparkle size={26} weight="duotone" style={{ color: 'var(--tok-green)' }} />
+                <div className="text-xs font-medium">配置好标签与参数后，点击右侧「立即生成」开始出图</div>
+                <div className="text-[11px] max-w-md" style={{ color: 'var(--text-muted)' }}>
+                  本地已运行 ComfyUI 时将自动调用 GPU 真实出图；未启动 ComfyUI 时默认走零显存 Sandbox 演示引擎，方便随时验证提示词与产物管理流程。
+                </div>
               </div>
-            </div>
-          )}
+            ))}
         </div>
       </section>
 

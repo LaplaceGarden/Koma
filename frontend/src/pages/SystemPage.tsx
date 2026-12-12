@@ -9,6 +9,8 @@ import {
   HardDrives,
   LinkSimple,
   Package,
+  Play,
+  StopCircle,
   Trash,
 } from '@phosphor-icons/react'
 import { useCallback, useEffect, useState } from 'react'
@@ -21,6 +23,10 @@ interface SystemPageProps {
   onSettingsSaved?: () => void
   onFreeVram: () => void
   freeingVram: boolean
+  startingComfy: boolean
+  stoppingComfy: boolean
+  onStartComfy: () => void
+  onStopComfy: () => void
   onNotify: (msg: string, kind?: 'success' | 'info' | 'error') => void
 }
 
@@ -30,6 +36,10 @@ export function SystemPage({
   onSettingsSaved,
   onFreeVram,
   freeingVram,
+  startingComfy,
+  stoppingComfy,
+  onStartComfy,
+  onStopComfy,
   onNotify,
 }: SystemPageProps) {
   const [settings, setSettings] = useState<Record<string, string>>({})
@@ -83,6 +93,8 @@ export function SystemPage({
       const updated = await api.updateSettings({
         comfyui_url: settings.comfyui_url || 'http://127.0.0.1:8188',
         comfyui_output_dir: settings.comfyui_output_dir || '',
+        comfyui_root_dir: settings.comfyui_root_dir || '',
+        comfyui_launch_args: settings.comfyui_launch_args ?? '--windows-standalone-build',
         engine_mode: settings.engine_mode || 'auto',
         thumb_cache_max_mb: settings.thumb_cache_max_mb || '256',
       })
@@ -306,22 +318,49 @@ export function SystemPage({
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {/* ComfyUI Connection & VRAM Control */}
           <div className="surface-card p-4 space-y-3.5">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h2 className="text-sm font-semibold m-0">ComfyUI 连接与显存释放</h2>
+                <h2 className="text-sm font-semibold m-0">ComfyUI 后台启动与连接</h2>
                 <p className="text-xs m-0 mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                  工作台自身不加载 PyTorch，所有推理全部交由本地 ComfyUI 极致复用显存缓存。
+                  工作台自身不加载 PyTorch，支持一键在后台静默拉起本地 ComfyUI 并复用显存缓存。
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={onFreeVram}
-                disabled={freeingVram || !status?.comfyui.connected}
-                className="btn-secondary px-3 py-1.5 text-xs inline-flex items-center gap-1.5 shrink-0"
-              >
-                <Broom size={14} style={{ color: 'var(--tok-orange)' }} />
-                <span>{freeingVram ? '释放中...' : '一键释放显存'}</span>
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {!status?.comfyui.connected ? (
+                  <button
+                    type="button"
+                    onClick={onStartComfy}
+                    disabled={startingComfy || Boolean(status?.comfyui.starting)}
+                    className="btn-primary px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
+                  >
+                    <Play size={13} weight="fill" />
+                    <span>{startingComfy || status?.comfyui.starting ? '正在启动后台...' : '启动 ComfyUI 后台'}</span>
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={onFreeVram}
+                      disabled={freeingVram}
+                      className="btn-secondary px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
+                    >
+                      <Broom size={14} style={{ color: 'var(--tok-orange)' }} />
+                      <span>{freeingVram ? '释放中...' : '一键释放显存'}</span>
+                    </button>
+                    {status?.comfyui.managed && (
+                      <button
+                        type="button"
+                        onClick={onStopComfy}
+                        disabled={stoppingComfy}
+                        className="btn-danger px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
+                      >
+                        <StopCircle size={14} />
+                        <span>{stoppingComfy ? '停止中...' : '停止后台'}</span>
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
             </div>
 
             <div className="space-y-2.5">
@@ -332,6 +371,35 @@ export function SystemPage({
                   value={settings.comfyui_url || ''}
                   onChange={(e) => setSettings((s) => ({ ...s, comfyui_url: e.target.value }))}
                   placeholder="http://127.0.0.1:8188"
+                  className="input-control w-full px-3 py-1.5 text-xs font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium mb-1">
+                  ComfyUI 安装根目录（留空将自动从输出目录推断）
+                </label>
+                <input
+                  type="text"
+                  value={settings.comfyui_root_dir || ''}
+                  onChange={(e) => setSettings((s) => ({ ...s, comfyui_root_dir: e.target.value }))}
+                  placeholder={status?.comfyui.resolved_root || '例如：C:\\AI\\ComfyUI_windows_portable'}
+                  className="input-control w-full px-3 py-1.5 text-xs font-mono"
+                />
+                {status?.comfyui.resolved_root && (
+                  <div className="text-[11px] mt-1 font-mono truncate" style={{ color: 'var(--tok-green)' }}>
+                    当前识别目录：{status.comfyui.resolved_root}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium mb-1">ComfyUI 后台启动附加参数</label>
+                <input
+                  type="text"
+                  value={settings.comfyui_launch_args ?? ''}
+                  onChange={(e) => setSettings((s) => ({ ...s, comfyui_launch_args: e.target.value }))}
+                  placeholder="--windows-standalone-build"
                   className="input-control w-full px-3 py-1.5 text-xs font-mono"
                 />
               </div>

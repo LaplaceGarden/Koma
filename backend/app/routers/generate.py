@@ -497,7 +497,7 @@ def list_jobs(limit: int = 20) -> list[dict[str, Any]]:
         if all_aids:
             placeholders = ",".join("?" for _ in all_aids)
             arows = conn.execute(
-                f"SELECT id, file_name, sha256, width, height, seed, model_name, is_favorite FROM artifacts WHERE id IN ({placeholders})",
+                f"SELECT id, file_name, sha256, width, height, seed, model_name, is_favorite FROM artifacts WHERE id IN ({placeholders}) AND is_trashed = 0",
                 list(all_aids),
             ).fetchall()
             for r in arows:

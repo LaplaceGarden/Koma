@@ -696,13 +696,6 @@ export function ArtifactsPage({
                     >
                       <ArrowCounterClockwise size={12} /> 还原
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => runBatch('delete_permanent')}
-                      className="btn-danger px-2.5 py-1 text-[11px]"
-                    >
-                      永久删除文件
-                    </button>
                   </>
                 )}
               </div>

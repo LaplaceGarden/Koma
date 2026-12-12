@@ -6,7 +6,9 @@ import {
   HardDrives,
   Images,
   MoonStars,
+  Play,
   Sparkle,
+  StopCircle,
   Sun,
   Tag,
 } from '@phosphor-icons/react'
@@ -22,6 +24,10 @@ interface TopBarProps {
   status: SystemStatus | null
   freeingVram: boolean
   onFreeVram: () => void
+  startingComfy: boolean
+  stoppingComfy: boolean
+  onStartComfy: () => void
+  onStopComfy: () => void
 }
 
 const NAV_ITEMS: Array<{ id: ActiveTab; label: string; icon: typeof Sparkle }> = [
@@ -40,10 +46,16 @@ export function TopBar({
   status,
   freeingVram,
   onFreeVram,
+  startingComfy,
+  stoppingComfy,
+  onStartComfy,
+  onStopComfy,
 }: TopBarProps) {
   const gpu = status?.telemetry.gpus?.[0]
   const ram = status?.telemetry.ram
   const comfyConnected = Boolean(status?.comfyui.connected)
+  const comfyStarting = startingComfy || Boolean(status?.comfyui.starting)
+  const comfyManaged = Boolean(status?.comfyui.managed)
   const activeEngine = status?.active_engine ?? 'sandbox'
   const runningJobs = status?.counts.running_jobs ?? 0
 
@@ -63,15 +75,11 @@ export function TopBar({
           className="flex items-center gap-2.5 shrink-0 group focus:outline-none"
           title="Koma 本地生图工作台"
         >
-          <span
-            className="w-7 h-7 rounded-md flex items-center justify-center font-mono text-xs font-bold tracking-tight"
-            style={{
-              backgroundColor: 'var(--tok-pink)',
-              color: '#ffffff',
-            }}
-          >
-            KM
-          </span>
+          <img
+            src="/frieren-logo.png"
+            alt="Koma"
+            className="w-8 h-8 rounded-full object-cover shrink-0 transition-transform group-hover:scale-105"
+          />
           <div className="flex flex-col items-start leading-tight">
             <span className="text-sm font-bold tracking-tight" style={{ color: 'var(--text-primary)' }}>
               Koma
@@ -200,18 +208,57 @@ export function TopBar({
           )}
         </div>
 
-        {/* One-Click Free VRAM when ComfyUI is connected */}
-        {comfyConnected && (
+        {/* One-Click Start ComfyUI (when offline) OR Free VRAM / Stop (when online) */}
+        {!comfyConnected ? (
           <button
             type="button"
-            onClick={onFreeVram}
-            disabled={freeingVram}
+            onClick={onStartComfy}
+            disabled={comfyStarting}
             className="btn-secondary flex items-center gap-1.5 px-2.5 py-1 text-xs whitespace-nowrap"
-            title="通知 ComfyUI 立即卸载显存中的模型缓存，释放显存与内存"
+            style={{
+              borderColor: comfyStarting ? 'var(--tok-yellow)' : 'color-mix(in srgb, var(--tok-green) 55%, var(--border))',
+            }}
+            title={
+              comfyStarting
+                ? 'ComfyUI 后台正在初始化加载中，就绪后自动切换 GPU 引擎'
+                : status?.comfyui.resolved_root
+                  ? `一键在后台静默启动 ComfyUI (${status.comfyui.resolved_root})`
+                  : '一键在后台启动本地 ComfyUI（如未自动识别目录，可在「引擎与存储」填写）'
+            }
           >
-            <Broom size={14} style={{ color: 'var(--tok-orange)' }} />
-            <span>{freeingVram ? '释放中...' : '释放显存'}</span>
+            <Play
+              size={13}
+              weight="fill"
+              className={comfyStarting ? 'animate-pulse' : ''}
+              style={{ color: comfyStarting ? 'var(--tok-yellow)' : 'var(--tok-green)' }}
+            />
+            <span>{comfyStarting ? '启动中...' : '启动 ComfyUI'}</span>
           </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              onClick={onFreeVram}
+              disabled={freeingVram}
+              className="btn-secondary flex items-center gap-1.5 px-2.5 py-1 text-xs whitespace-nowrap"
+              title="通知 ComfyUI 立即卸载显存中的模型缓存，释放显存与内存"
+            >
+              <Broom size={14} style={{ color: 'var(--tok-orange)' }} />
+              <span>{freeingVram ? '释放中...' : '释放显存'}</span>
+            </button>
+            {comfyManaged && (
+              <button
+                type="button"
+                onClick={onStopComfy}
+                disabled={stoppingComfy}
+                className="btn-secondary flex items-center gap-1 px-2 py-1 text-xs whitespace-nowrap"
+                title={`停止由 Koma 启动的 ComfyUI 后台进程 (PID ${status?.comfyui.pid ?? ''})`}
+              >
+                <StopCircle size={14} style={{ color: 'var(--tok-red)' }} />
+                <span>{stoppingComfy ? '停止中...' : '停止'}</span>
+              </button>
+            )}
+          </>
         )}
 
         {/* Quick Dark <-> Light Theme Switcher */}

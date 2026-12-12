@@ -8,6 +8,12 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, HTTPException
 
 from ..comfy_client import ComfyUIClient
+from ..comfy_launcher import (
+    get_launcher_status,
+    read_comfyui_log,
+    start_comfyui_background,
+    stop_comfyui_background,
+)
 from ..config import DEFAULT_SETTINGS
 from ..db import db_session, get_settings, set_setting, utc_now
 from ..schemas import (
@@ -38,6 +44,7 @@ async def get_system_status() -> dict[str, Any]:
     client = ComfyUIClient(comfy_url)
     health = await client.check_health(timeout=1.5)
     telemetry = get_system_telemetry(health.get("system_stats"))
+    launcher = get_launcher_status(bool(health["connected"]), settings)
 
     with db_session() as conn:
         tag_count = int(conn.execute("SELECT COUNT(*) FROM prompt_tags").fetchone()[0])
@@ -52,6 +59,12 @@ async def get_system_status() -> dict[str, Any]:
             "connected": health["connected"],
             "url": comfy_url,
             "error": health.get("error"),
+            "starting": launcher["starting"],
+            "managed": launcher["managed"],
+            "pid": launcher["pid"],
+            "can_launch": launcher["configured"],
+            "resolved_root": launcher["resolved_root"],
+            "last_error": launcher["last_error"],
         },
         "engine_mode": settings.get("engine_mode", "auto"),
         "active_engine": "comfyui" if (health["connected"] and settings.get("engine_mode") != "sandbox") else "sandbox",
@@ -129,6 +142,30 @@ async def free_comfyui_vram() -> dict[str, Any]:
         return await client.free_memory(unload_models=True, free_memory=True)
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"无法释放显存（ComfyUI 未连接或接口不可用）: {exc}")
+
+
+@router.post("/comfyui/start")
+async def start_comfyui() -> dict[str, Any]:
+    settings = get_settings()
+    client = ComfyUIClient(settings.get("comfyui_url", "http://127.0.0.1:8188"))
+    health = await client.check_health(timeout=1.0)
+    try:
+        return start_comfyui_background(already_connected=bool(health["connected"]))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/comfyui/stop")
+def stop_comfyui() -> dict[str, Any]:
+    try:
+        return stop_comfyui_background()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@router.get("/comfyui/log")
+def get_comfyui_log(lines: int = 80) -> dict[str, Any]:
+    return read_comfyui_log(tail_lines=lines)
 
 
 # ---------- Watched Folders (Zero-Copy Mounting) ----------

@@ -323,6 +323,24 @@ export const api = {
       body: JSON.stringify({ settings }),
     }),
   freeComfyVram: () => request<{ ok: boolean }>('/api/system/comfyui/free', { method: 'POST' }),
+  startComfyUi: () =>
+    request<{
+      ok: boolean
+      already_running?: boolean
+      starting?: boolean
+      managed?: boolean
+      pid?: number | null
+      resolved_root?: string
+      log_path?: string
+      message?: string
+    }>('/api/system/comfyui/start', { method: 'POST' }),
+  stopComfyUi: () =>
+    request<{ ok: boolean; stopped?: boolean; pid?: number | null; message?: string }>(
+      '/api/system/comfyui/stop',
+      { method: 'POST' },
+    ),
+  getComfyUiLog: (lines = 80) =>
+    request<{ exists: boolean; path: string; content: string }>(`/api/system/comfyui/log?lines=${lines}`),
   getFolders: () => request<WatchedFolder[]>('/api/system/folders'),
   addFolder: (body: { name: string; path: string }) =>
     request<WatchedFolder & { scan_result?: Record<string, unknown> }>('/api/system/folders', {
