@@ -214,6 +214,7 @@ CREATE TABLE IF NOT EXISTS lora_profiles (
     recommended_weight REAL NOT NULL DEFAULT 0.8,
     trigger_words_json TEXT NOT NULL DEFAULT '[]',
     recommended_tags_json TEXT NOT NULL DEFAULT '[]',
+    recommended_params_json TEXT NOT NULL DEFAULT '{}',
     notes TEXT NOT NULL DEFAULT '',
     civitai_model_id INTEGER,
     sha256 TEXT NOT NULL DEFAULT '',
@@ -569,6 +570,11 @@ def init_db() -> None:
     with db_session() as conn:
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.executescript(SCHEMA_SQL)
+
+        # Lightweight additive migration for existing DBs missing recommended_params_json on lora_profiles
+        lp_cols = {r[1] for r in conn.execute("PRAGMA table_info(lora_profiles)").fetchall()}
+        if "recommended_params_json" not in lp_cols:
+            conn.execute("ALTER TABLE lora_profiles ADD COLUMN recommended_params_json TEXT NOT NULL DEFAULT '{}'")
 
         # Ensure default settings
         for key, value in DEFAULT_SETTINGS.items():

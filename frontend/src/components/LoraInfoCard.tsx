@@ -1,4 +1,4 @@
-import { Lightning, MagicWand, PencilSimple, Plus, Warning } from '@phosphor-icons/react'
+import { Lightning, MagicWand, PencilSimple, Plus, SlidersHorizontal, Warning } from '@phosphor-icons/react'
 import type { LoraProfile, ModelArch } from '../types'
 
 interface LoraInfoCardProps {
@@ -7,6 +7,7 @@ interface LoraInfoCardProps {
   currentArch?: ModelArch
   currentWeight?: number
   onApplyWeight?: (w: number) => void
+  onRequestApplyAll?: (profile: LoraProfile) => void
   onInjectTriggers: (words: string[]) => void
   onInjectRecommended: (tags: string[]) => void
   onEdit: (fileName: string) => void
@@ -34,6 +35,7 @@ export function LoraInfoCard({
   currentArch,
   currentWeight,
   onApplyWeight,
+  onRequestApplyAll,
   onInjectTriggers,
   onInjectRecommended,
   onEdit,
@@ -42,6 +44,12 @@ export function LoraInfoCard({
   const mismatch = isArchMismatch(profile?.model_arch, currentArch)
   const triggers = profile?.trigger_words || []
   const recTags = profile?.recommended_tags || []
+  const recParams = profile?.recommended_params || {}
+  const recParamChips: string[] = []
+  if (recParams.steps) recParamChips.push(`${recParams.steps}步`)
+  if (recParams.cfg !== undefined) recParamChips.push(`CFG ${recParams.cfg}`)
+  if (recParams.sampler) recParamChips.push(recParams.sampler)
+  if (recParams.width && recParams.height) recParamChips.push(`${recParams.width}×${recParams.height}`)
   const recWeight = profile?.recommended_weight
   const weightDiffers =
     onApplyWeight !== undefined &&
@@ -139,8 +147,31 @@ export function LoraInfoCard({
         </p>
       )}
 
+      {/* Recommended Params Summary */}
+      {recParamChips.length > 0 && (
+        <div className="text-[10px] font-mono truncate" style={{ color: 'var(--text-faint)' }}>
+          推荐参数：{recParamChips.join(' · ')}
+        </div>
+      )}
+
       {/* Trigger Words Pills + Action Bar */}
       <div className="flex flex-wrap items-center gap-1 pt-0.5">
+        {onRequestApplyAll && (
+          <button
+            type="button"
+            onClick={() => onRequestApplyAll(profile)}
+            className="px-1.5 py-0.5 rounded text-[10px] font-medium inline-flex items-center gap-1 border"
+            style={{
+              backgroundColor: 'color-mix(in srgb, var(--tok-green) 16%, transparent)',
+              borderColor: 'color-mix(in srgb, var(--tok-green) 45%, transparent)',
+              color: 'var(--tok-green)',
+            }}
+            title="弹窗预览并一键应用该 LoRA 的推荐权重、触发词与采样参数"
+          >
+            <SlidersHorizontal size={10} />
+            <span>一键应用推荐</span>
+          </button>
+        )}
         {triggers.map((tw) => (
           <button
             key={tw}

@@ -233,6 +233,7 @@ class LoraProfileUpsert(BaseModel):
     recommended_weight: float = Field(default=0.8, ge=-2.0, le=2.0)
     trigger_words: list[str] = Field(default_factory=list)
     recommended_tags: list[str] = Field(default_factory=list)
+    recommended_params: dict[str, Any] = Field(default_factory=dict)
     notes: str = Field(default="", max_length=600)
 
 

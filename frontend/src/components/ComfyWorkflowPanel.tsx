@@ -19,6 +19,7 @@ interface ComfyWorkflowPanelProps {
   bindingsOverride: ComfyWorkflowBindings
   overrideModel: boolean
   loraProfiles?: Map<string, LoraProfile>
+  onRequestApplyLora?: (profile: LoraProfile) => void
   onInjectTriggers?: (words: string[]) => void
   onInjectRecommended?: (tags: string[]) => void
   onEditLoraProfile?: (fileName: string) => void
@@ -35,6 +36,7 @@ export function ComfyWorkflowPanel({
   bindingsOverride,
   overrideModel,
   loraProfiles,
+  onRequestApplyLora,
   onInjectTriggers,
   onInjectRecommended,
   onEditLoraProfile,
@@ -394,6 +396,7 @@ export function ComfyWorkflowPanel({
                       key={normKey}
                       fileName={normKey}
                       profile={prof}
+                      onRequestApplyAll={onRequestApplyLora}
                       onInjectTriggers={onInjectTriggers}
                       onInjectRecommended={onInjectRecommended}
                       onEdit={onEditLoraProfile}

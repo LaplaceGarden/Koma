@@ -19,6 +19,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, composePromptString, normalizeLoraKey, parseRawPromptToChips } from '../api/client'
 import { ComfyWorkflowPanel } from '../components/ComfyWorkflowPanel'
+import { LoraApplyConfirmModal, type LoraApplySelection } from '../components/LoraApplyConfirmModal'
 import { LoraInfoCard } from '../components/LoraInfoCard'
 import { LoraProfileModal } from '../components/LoraProfileModal'
 import { ParameterTooltip } from '../components/ParameterTooltip'
@@ -134,6 +135,10 @@ export function StudioPage({
   const [resources, setResources] = useState<GenerationResourcesResponse | null>(null)
   const [loraProfilesList, setLoraProfilesList] = useState<LoraProfile[]>([])
   const [editingLoraFile, setEditingLoraFile] = useState<string | null>(null)
+  const [applyConfirmTarget, setApplyConfirmTarget] = useState<{
+    profile: LoraProfile
+    loraIndex?: number
+  } | null>(null)
   const [scanningLoras, setScanningLoras] = useState(false)
   const [jobs, setJobs] = useState<GenerationJob[]>([])
   const [submitting, setSubmitting] = useState(false)
@@ -479,7 +484,7 @@ export function StudioPage({
   }, [loraProfilesList])
 
   const injectPositiveTexts = useCallback(
-    (texts: string[], mode: 'prepend' | 'append') => {
+    (texts: string[], mode: 'prepend' | 'append', silent = false) => {
       const cleaned = texts.map((s) => s.trim()).filter(Boolean)
       if (!cleaned.length) return
       if (positiveRawOverride !== null) {
@@ -514,14 +519,62 @@ export function StudioPage({
           return mode === 'prepend' ? [...newChips, ...prev] : [...prev, ...newChips]
         })
       }
-      onNotify(
-        mode === 'prepend'
-          ? `已将触发词插入正向提示词开头：${cleaned.join(', ')}`
-          : `已追加 ${cleaned.length} 个推荐提示词`,
-        'success',
-      )
+      if (!silent) {
+        onNotify(
+          mode === 'prepend'
+            ? `已将触发词插入正向提示词开头：${cleaned.join(', ')}`
+            : `已追加 ${cleaned.length} 个推荐提示词`,
+          'success',
+        )
+      }
     },
     [positiveRawOverride, tagLookup, onNotify],
+  )
+
+  const handleConfirmApplyLora = useCallback(
+    (selection: LoraApplySelection) => {
+      if (!applyConfirmTarget) return
+      const { profile, loraIndex } = applyConfirmTarget
+      const appliedParts: string[] = []
+
+      if (selection.applyWeight && loraIndex !== undefined) {
+        const w = profile.recommended_weight
+        setLoras((prev) =>
+          prev.map((x, idx) => (idx === loraIndex ? { ...x, strength_model: w, strength_clip: w } : x)),
+        )
+        appliedParts.push(`权重 ${w.toFixed(2)}`)
+      }
+
+      if (selection.applyTriggers && profile.trigger_words.length > 0) {
+        injectPositiveTexts(profile.trigger_words, 'prepend', true)
+        appliedParts.push(`触发词 (${profile.trigger_words.length})`)
+      }
+
+      if (selection.applyRecommendedTags && profile.recommended_tags.length > 0) {
+        injectPositiveTexts(profile.recommended_tags, 'append', true)
+        appliedParts.push(`推荐词 (${profile.recommended_tags.length})`)
+      }
+
+      if (selection.applySamplingParams && profile.recommended_params) {
+        const rp = profile.recommended_params
+        if (rp.steps !== undefined) setSteps(rp.steps)
+        if (rp.cfg !== undefined) setCfg(rp.cfg)
+        if (rp.sampler) setSampler(rp.sampler)
+        if (rp.scheduler) setScheduler(rp.scheduler)
+        if (rp.width !== undefined) setWidth(rp.width)
+        if (rp.height !== undefined) setHeight(rp.height)
+        if (rp.clip_type && (profile.model_arch === 'anima' || profile.model_arch === 'anima_turbo')) {
+          setClipType(rp.clip_type)
+        }
+        appliedParts.push('采样参数')
+      }
+
+      setApplyConfirmTarget(null)
+      if (appliedParts.length > 0) {
+        onNotify(`已为「${profile.display_name}」应用：${appliedParts.join('、')}`, 'success')
+      }
+    },
+    [applyConfirmTarget, injectPositiveTexts, onNotify],
   )
 
   const handleScanAllLoras = async () => {
@@ -754,7 +807,7 @@ export function StudioPage({
 
   // Keyboard shortcut Ctrl+Enter / Cmd+Enter ONLY when Studio tab is active and no modal is open
   useEffect(() => {
-    if (!isActive || showPresetSave || workflowPreview !== null || editingLoraFile !== null) return
+    if (!isActive || showPresetSave || workflowPreview !== null || editingLoraFile !== null || applyConfirmTarget !== null) return
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault()
@@ -763,7 +816,7 @@ export function StudioPage({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [isActive, showPresetSave, workflowPreview, editingLoraFile, handleGenerate])
+  }, [isActive, showPresetSave, workflowPreview, editingLoraFile, applyConfirmTarget, handleGenerate])
 
   const handleSavePreset = async () => {
     if (!presetName.trim()) {
@@ -1083,6 +1136,7 @@ export function StudioPage({
             bindingsOverride={workflowBindings}
             overrideModel={overrideWorkflowModel}
             loraProfiles={loraProfilesMap}
+            onRequestApplyLora={(prof) => setApplyConfirmTarget({ profile: prof })}
             onInjectTriggers={(words) => injectPositiveTexts(words, 'prepend')}
             onInjectRecommended={(rec) => injectPositiveTexts(rec, 'append')}
             onEditLoraProfile={(fn) => setEditingLoraFile(fn)}
@@ -1515,6 +1569,7 @@ export function StudioPage({
                           prev.map((x, idx) => (idx === i ? { ...x, strength_model: w, strength_clip: w } : x)),
                         )
                       }
+                      onRequestApplyAll={(p) => setApplyConfirmTarget({ profile: p, loraIndex: i })}
                       onInjectTriggers={(words) => injectPositiveTexts(words, 'prepend')}
                       onInjectRecommended={(rec) => injectPositiveTexts(rec, 'append')}
                       onEdit={(fn) => setEditingLoraFile(fn)}
@@ -1875,6 +1930,30 @@ export function StudioPage({
             ])
           }}
           onNotify={onNotify}
+        />
+      )}
+
+      {/* LoRA One-Click Apply Recommended Params Confirmation Modal */}
+      {applyConfirmTarget && (
+        <LoraApplyConfirmModal
+          profile={applyConfirmTarget.profile}
+          canSetWeight={applyConfirmTarget.loraIndex !== undefined}
+          currentParams={{
+            steps,
+            cfg,
+            sampler,
+            scheduler,
+            width,
+            height,
+            clipType,
+            loraWeight:
+              applyConfirmTarget.loraIndex !== undefined
+                ? loras[applyConfirmTarget.loraIndex]?.strength_model
+                : undefined,
+          }}
+          existingPositiveLower={activePositiveSet}
+          onCancel={() => setApplyConfirmTarget(null)}
+          onConfirm={handleConfirmApplyLora}
         />
       )}
     </div>

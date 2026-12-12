@@ -169,6 +169,16 @@ export interface LoraItem {
   enabled: boolean
 }
 
+export interface LoraRecommendedParams {
+  steps?: number
+  cfg?: number
+  sampler?: string
+  scheduler?: string
+  width?: number
+  height?: number
+  clip_type?: string
+}
+
 export interface LoraProfile {
   id: number
   file_name: string
@@ -177,6 +187,7 @@ export interface LoraProfile {
   recommended_weight: number
   trigger_words: string[]
   recommended_tags: string[]
+  recommended_params?: LoraRecommendedParams
   notes: string
   civitai_model_id: number | null
   sha256: string

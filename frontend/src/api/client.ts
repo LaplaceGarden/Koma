@@ -321,6 +321,15 @@ export const api = {
       recommended_weight: number
       trigger_words: string[]
       recommended_tags: string[]
+      recommended_params?: {
+        steps?: number
+        cfg?: number
+        sampler?: string
+        scheduler?: string
+        width?: number
+        height?: number
+        clip_type?: string
+      }
       notes: string
     },
   ) =>

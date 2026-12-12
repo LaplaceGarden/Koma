@@ -161,10 +161,51 @@ def _normalize_str_list(items: list[str]) -> list[str]:
     return out
 
 
+_CIVITAI_SAMPLER_MAP = {
+    "euler a": ("euler_ancestral", "normal"),
+    "euler ancestral": ("euler_ancestral", "normal"),
+    "euler": ("euler", "normal"),
+    "dpm++ 2m": ("dpmpp_2m", "normal"),
+    "dpm++ 2m karras": ("dpmpp_2m", "karras"),
+    "dpm++ 2m sde": ("dpmpp_2m_sde", "normal"),
+    "dpm++ 2m sde karras": ("dpmpp_2m_sde", "karras"),
+    "dpm++ sde": ("dpmpp_sde", "normal"),
+    "dpm++ sde karras": ("dpmpp_sde", "karras"),
+    "er_sde simple": ("er_sde", "simple"),
+    "er_sde": ("er_sde", "simple"),
+}
+
+
+def _normalize_recommended_params(raw: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    if isinstance(raw.get("steps"), (int, float)) and 1 <= int(raw["steps"]) <= 150:
+        out["steps"] = int(raw["steps"])
+    if isinstance(raw.get("cfg"), (int, float)) and 0.0 <= float(raw["cfg"]) <= 30.0:
+        out["cfg"] = round(float(raw["cfg"]), 2)
+    if isinstance(raw.get("width"), (int, float)) and 256 <= int(raw["width"]) <= 2048:
+        out["width"] = int(raw["width"])
+    if isinstance(raw.get("height"), (int, float)) and 256 <= int(raw["height"]) <= 2048:
+        out["height"] = int(raw["height"])
+    if isinstance(raw.get("sampler"), str) and raw["sampler"].strip():
+        out["sampler"] = raw["sampler"].strip()
+    if isinstance(raw.get("scheduler"), str) and raw["scheduler"].strip():
+        out["scheduler"] = raw["scheduler"].strip()
+    if isinstance(raw.get("clip_type"), str) and raw["clip_type"].strip():
+        out["clip_type"] = raw["clip_type"].strip()
+    return out
+
+
 def _serialize_profile(row: Any, local_files: dict[str, Path] | None = None) -> dict[str, Any]:
     d = dict(row)
     fname = _normalize_lora_key(d["file_name"])
     exists_locally = True if local_files is None else (fname in local_files)
+    raw_params = d.get("recommended_params_json") or "{}"
+    try:
+        rec_params = _normalize_recommended_params(json.loads(raw_params))
+    except Exception:
+        rec_params = {}
     return {
         "id": d["id"],
         "file_name": fname,
@@ -173,6 +214,7 @@ def _serialize_profile(row: Any, local_files: dict[str, Path] | None = None) -> 
         "recommended_weight": float(d["recommended_weight"] if d["recommended_weight"] is not None else 0.8),
         "trigger_words": json.loads(d["trigger_words_json"] or "[]"),
         "recommended_tags": json.loads(d["recommended_tags_json"] or "[]"),
+        "recommended_params": rec_params,
         "notes": d["notes"] or "",
         "civitai_model_id": d["civitai_model_id"],
         "sha256": d["sha256"] or "",
@@ -308,11 +350,32 @@ async def _lookup_civitai_by_hash(
             except Exception:
                 pass
         clean_desc = " ".join(re.sub(r"<[^>]+>", " ", raw_desc).split())[:280]
+        sample_params: dict[str, Any] = {}
+        for im in (v.get("images") or [])[:4]:
+            meta = im.get("meta") if isinstance(im, dict) else None
+            if not isinstance(meta, dict):
+                continue
+            if "steps" not in sample_params and isinstance(meta.get("steps"), (int, float)):
+                sample_params["steps"] = int(meta["steps"])
+            if "cfg" not in sample_params and isinstance(meta.get("cfgScale"), (int, float)):
+                sample_params["cfg"] = float(meta["cfgScale"])
+            if "sampler" not in sample_params and isinstance(meta.get("sampler"), str):
+                mapped = _CIVITAI_SAMPLER_MAP.get(meta["sampler"].strip().lower())
+                if mapped:
+                    sample_params["sampler"], sample_params["scheduler"] = mapped
+            if "width" not in sample_params and isinstance(meta.get("Size"), str) and "x" in meta["Size"].lower():
+                parts = meta["Size"].lower().split("x", 1)
+                if parts[0].strip().isdigit() and parts[1].strip().isdigit():
+                    sample_params["width"] = int(parts[0].strip())
+                    sample_params["height"] = int(parts[1].strip())
+            if sample_params:
+                break
         return {
             "civitai_model_id": int(model_id) if model_id else None,
             "display_name": model_name,
             "model_arch": base_arch,
             "trigger_words": trained_words,
+            "recommended_params": _normalize_recommended_params(sample_params),
             "notes": clean_desc,
         }, False
     except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError):
@@ -337,6 +400,7 @@ def upsert_lora_profile(file_name: str, payload: LoraProfileUpsert) -> dict[str,
     now = utc_now()
     triggers = _normalize_str_list(payload.trigger_words)
     rec_tags = _normalize_str_list(payload.recommended_tags)
+    rec_params = _normalize_recommended_params(payload.recommended_params)
     display_name = payload.display_name.strip() or Path(clean_name).stem
 
     with db_session() as conn:
@@ -346,7 +410,8 @@ def upsert_lora_profile(file_name: str, payload: LoraProfileUpsert) -> dict[str,
                 """
                 UPDATE lora_profiles
                 SET display_name = ?, model_arch = ?, recommended_weight = ?,
-                    trigger_words_json = ?, recommended_tags_json = ?, notes = ?, updated_at = ?
+                    trigger_words_json = ?, recommended_tags_json = ?, recommended_params_json = ?,
+                    notes = ?, updated_at = ?
                 WHERE file_name = ?
                 """,
                 (
@@ -355,6 +420,7 @@ def upsert_lora_profile(file_name: str, payload: LoraProfileUpsert) -> dict[str,
                     float(payload.recommended_weight),
                     json.dumps(triggers, ensure_ascii=False),
                     json.dumps(rec_tags, ensure_ascii=False),
+                    json.dumps(rec_params, ensure_ascii=False),
                     payload.notes.strip(),
                     now,
                     clean_name,
@@ -365,8 +431,8 @@ def upsert_lora_profile(file_name: str, payload: LoraProfileUpsert) -> dict[str,
                 """
                 INSERT INTO lora_profiles
                 (file_name, display_name, model_arch, recommended_weight, trigger_words_json,
-                 recommended_tags_json, notes, civitai_model_id, sha256, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, '', ?, ?)
+                 recommended_tags_json, recommended_params_json, notes, civitai_model_id, sha256, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, '', ?, ?)
                 """,
                 (
                     clean_name,
@@ -375,6 +441,7 @@ def upsert_lora_profile(file_name: str, payload: LoraProfileUpsert) -> dict[str,
                     float(payload.recommended_weight),
                     json.dumps(triggers, ensure_ascii=False),
                     json.dumps(rec_tags, ensure_ascii=False),
+                    json.dumps(rec_params, ensure_ascii=False),
                     payload.notes.strip(),
                     now,
                     now,
@@ -484,6 +551,9 @@ async def auto_detect_lora_profiles(payload: LoraAutoDetectRequest) -> dict[str,
             )
             notes = (civitai_info.get("notes") if civitai_info else "") or ""
             civitai_id = civitai_info.get("civitai_model_id") if civitai_info else None
+            rec_params = _normalize_recommended_params(
+                civitai_info.get("recommended_params") if civitai_info else {}
+            )
             rec_weight = float(existing["recommended_weight"]) if (existing and existing.get("recommended_weight") is not None) else 0.8
 
             return {
@@ -494,6 +564,7 @@ async def auto_detect_lora_profiles(payload: LoraAutoDetectRequest) -> dict[str,
                 "recommended_weight": rec_weight,
                 "trigger_words": triggers,
                 "recommended_tags": rec_tags,
+                "recommended_params": rec_params,
                 "notes": notes,
                 "civitai_model_id": civitai_id,
                 "sha256": persisted_sha,
@@ -517,6 +588,13 @@ async def auto_detect_lora_profiles(payload: LoraAutoDetectRequest) -> dict[str,
         for item in inspected_results:
             existing = item["existing"]
             notes = item["notes"] or (str(existing["notes"]) if existing and existing.get("notes") else "")
+            existing_params = {}
+            if existing and existing.get("recommended_params_json"):
+                try:
+                    existing_params = _normalize_recommended_params(json.loads(existing["recommended_params_json"]))
+                except Exception:
+                    existing_params = {}
+            merged_params = item["recommended_params"] or existing_params
             updated_profiles.append({
                 "id": int(existing["id"]) if existing else 0,
                 "file_name": item["file_name"],
@@ -525,6 +603,7 @@ async def auto_detect_lora_profiles(payload: LoraAutoDetectRequest) -> dict[str,
                 "recommended_weight": item["recommended_weight"],
                 "trigger_words": item["trigger_words"],
                 "recommended_tags": item["recommended_tags"],
+                "recommended_params": merged_params,
                 "notes": notes,
                 "civitai_model_id": item["civitai_model_id"] or (existing.get("civitai_model_id") if existing else None),
                 "sha256": item["sha256"],
@@ -541,11 +620,18 @@ async def auto_detect_lora_profiles(payload: LoraAutoDetectRequest) -> dict[str,
                 arch = item["model_arch"]
                 triggers = item["trigger_words"]
                 rec_tags = item["recommended_tags"]
+                rec_params = item["recommended_params"]
                 notes = item["notes"]
                 civitai_id = item["civitai_model_id"]
                 sha = item["sha256"]
 
                 if existing:
+                    existing_params: dict[str, Any] = {}
+                    if existing.get("recommended_params_json"):
+                        try:
+                            existing_params = _normalize_recommended_params(json.loads(existing["recommended_params_json"]))
+                        except Exception:
+                            existing_params = {}
                     if not payload.overwrite:
                         display_name = existing["display_name"] or display_name
                         arch = existing["model_arch"] if existing["model_arch"] not in ("", "unknown") else arch
@@ -555,15 +641,21 @@ async def auto_detect_lora_profiles(payload: LoraAutoDetectRequest) -> dict[str,
                         existing_rec = json.loads(existing["recommended_tags_json"] or "[]")
                         if existing_rec:
                             rec_tags = existing_rec
+                        if existing_params:
+                            rec_params = existing_params
                         notes = existing["notes"] or notes
-                    elif not notes and existing.get("notes"):
-                        notes = str(existing["notes"])
+                    else:
+                        if not notes and existing.get("notes"):
+                            notes = str(existing["notes"])
+                        if not rec_params and existing_params:
+                            rec_params = existing_params
 
                     conn.execute(
                         """
                         UPDATE lora_profiles
                         SET display_name = ?, model_arch = ?, trigger_words_json = ?,
-                            recommended_tags_json = ?, notes = ?, civitai_model_id = COALESCE(?, civitai_model_id),
+                            recommended_tags_json = ?, recommended_params_json = ?, notes = ?,
+                            civitai_model_id = COALESCE(?, civitai_model_id),
                             sha256 = ?, updated_at = ?
                         WHERE file_name = ?
                         """,
@@ -572,6 +664,7 @@ async def auto_detect_lora_profiles(payload: LoraAutoDetectRequest) -> dict[str,
                             arch,
                             json.dumps(triggers, ensure_ascii=False),
                             json.dumps(rec_tags, ensure_ascii=False),
+                            json.dumps(rec_params, ensure_ascii=False),
                             notes,
                             civitai_id,
                             sha,
@@ -584,8 +677,8 @@ async def auto_detect_lora_profiles(payload: LoraAutoDetectRequest) -> dict[str,
                         """
                         INSERT INTO lora_profiles
                         (file_name, display_name, model_arch, recommended_weight, trigger_words_json,
-                         recommended_tags_json, notes, civitai_model_id, sha256, created_at, updated_at)
-                        VALUES (?, ?, ?, 0.8, ?, ?, ?, ?, ?, ?, ?)
+                         recommended_tags_json, recommended_params_json, notes, civitai_model_id, sha256, created_at, updated_at)
+                        VALUES (?, ?, ?, 0.8, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             fname,
@@ -593,6 +686,7 @@ async def auto_detect_lora_profiles(payload: LoraAutoDetectRequest) -> dict[str,
                             arch,
                             json.dumps(triggers, ensure_ascii=False),
                             json.dumps(rec_tags, ensure_ascii=False),
+                            json.dumps(rec_params, ensure_ascii=False),
                             notes,
                             civitai_id,
                             sha,

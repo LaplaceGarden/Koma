@@ -31,6 +31,12 @@ export function LoraProfileModal({
   const [recWeight, setRecWeight] = useState(initial?.recommended_weight ?? 0.8)
   const [triggersText, setTriggersText] = useState((initial?.trigger_words || []).join(', '))
   const [recTagsText, setRecTagsText] = useState((initial?.recommended_tags || []).join(', '))
+  const [recSteps, setRecSteps] = useState(initial?.recommended_params?.steps ? String(initial.recommended_params.steps) : '')
+  const [recCfg, setRecCfg] = useState(initial?.recommended_params?.cfg !== undefined ? String(initial.recommended_params.cfg) : '')
+  const [recSampler, setRecSampler] = useState(initial?.recommended_params?.sampler || '')
+  const [recScheduler, setRecScheduler] = useState(initial?.recommended_params?.scheduler || '')
+  const [recWidth, setRecWidth] = useState(initial?.recommended_params?.width ? String(initial.recommended_params.width) : '')
+  const [recHeight, setRecHeight] = useState(initial?.recommended_params?.height ? String(initial.recommended_params.height) : '')
   const [notes, setNotes] = useState(initial?.notes || '')
   const [saving, setSaving] = useState(false)
   const [detecting, setDetecting] = useState(false)
@@ -51,6 +57,12 @@ export function LoraProfileModal({
         setRecWeight(p.recommended_weight)
         setTriggersText(p.trigger_words.join(', '))
         setRecTagsText(p.recommended_tags.join(', '))
+        if (p.recommended_params?.steps) setRecSteps(String(p.recommended_params.steps))
+        if (p.recommended_params?.cfg !== undefined) setRecCfg(String(p.recommended_params.cfg))
+        if (p.recommended_params?.sampler) setRecSampler(p.recommended_params.sampler)
+        if (p.recommended_params?.scheduler) setRecScheduler(p.recommended_params.scheduler)
+        if (p.recommended_params?.width) setRecWidth(String(p.recommended_params.width))
+        if (p.recommended_params?.height) setRecHeight(String(p.recommended_params.height))
         if (p.notes) setNotes(p.notes)
         onNotify('已识别并填入表单（未写入数据库），请确认后点击「保存档案」生效', 'info')
       }
@@ -64,12 +76,22 @@ export function LoraProfileModal({
   const handleSave = async () => {
     setSaving(true)
     try {
+      const recParams: Record<string, string | number> = {}
+      if (recSteps.trim() && Number.isFinite(Number(recSteps))) recParams.steps = Math.round(Number(recSteps))
+      if (recCfg.trim() && Number.isFinite(Number(recCfg))) recParams.cfg = Number(recCfg)
+      if (recSampler.trim()) recParams.sampler = recSampler.trim()
+      if (recScheduler.trim()) recParams.scheduler = recScheduler.trim()
+      if (recWidth.trim() && Number.isFinite(Number(recWidth))) recParams.width = Math.round(Number(recWidth))
+      if (recHeight.trim() && Number.isFinite(Number(recHeight))) recParams.height = Math.round(Number(recHeight))
+      if (initial?.recommended_params?.clip_type) recParams.clip_type = initial.recommended_params.clip_type
+
       const saved = await api.upsertLoraProfile(fileName, {
         display_name: displayName.trim() || fileName.replace(/\.safetensors$/i, ''),
         model_arch: modelArch,
         recommended_weight: Number(recWeight) || 0.8,
         trigger_words: splitCsv(triggersText),
         recommended_tags: splitCsv(recTagsText),
+        recommended_params: recParams,
         notes: notes.trim(),
       })
       onSaved(saved)
@@ -167,6 +189,63 @@ export function LoraProfileModal({
             placeholder="例如：score 9, score 8, fox ears, red nails"
             className="input-control w-full px-2.5 py-1.5 text-xs font-mono"
           />
+        </div>
+
+        <div>
+          <label className="block text-xs font-medium mb-1">推荐采样参数（可选，用于「一键应用推荐」）</label>
+          <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+            <input
+              type="number"
+              value={recSteps}
+              onChange={(e) => setRecSteps(e.target.value)}
+              placeholder="步数 28"
+              title="推荐步数 (Steps)"
+              className="input-control px-2 py-1 text-[11px] font-mono"
+            />
+            <input
+              type="number"
+              step={0.5}
+              value={recCfg}
+              onChange={(e) => setRecCfg(e.target.value)}
+              placeholder="CFG 5.5"
+              title="推荐 CFG"
+              className="input-control px-2 py-1 text-[11px] font-mono"
+            />
+            <input
+              type="text"
+              value={recSampler}
+              onChange={(e) => setRecSampler(e.target.value)}
+              placeholder="采样器"
+              title="推荐采样器（如 euler_ancestral / er_sde）"
+              className="input-control px-2 py-1 text-[11px] font-mono"
+            />
+            <input
+              type="text"
+              value={recScheduler}
+              onChange={(e) => setRecScheduler(e.target.value)}
+              placeholder="调度器"
+              title="推荐调度器（如 normal / simple）"
+              className="input-control px-2 py-1 text-[11px] font-mono"
+            />
+            <input
+              type="number"
+              step={64}
+              value={recWidth}
+              onChange={(e) => setRecWidth(e.target.value)}
+              placeholder="宽 832"
+              title="推荐宽度"
+              className="input-control px-2 py-1 text-[11px] font-mono"
+            />
+            <input
+              type="number"
+              step={64}
+              value={recHeight}
+              onChange={(e) => setRecHeight(e.target.value)}
+              placeholder="高 1216"
+              title="推荐高度"
+              className="input-control px-2 py-1 text-[11px] font-mono"
+            />
+          </div>
         </div>
 
         <div>
