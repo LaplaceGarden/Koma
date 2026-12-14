@@ -1,22 +1,29 @@
-import { useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import {
   ArrowCounterClockwise,
+  ArrowsClockwise,
+  BookOpen,
   Check,
+  CloudArrowDown,
   FlowArrow,
+  FolderOpen,
   MoonStars,
   Palette,
   Sliders,
   Sparkle,
   Sun,
   TextAa,
+  Trash,
+  WarningCircle,
 } from '@phosphor-icons/react'
+import { api } from '../api/client'
 import {
   getThemeMeta,
   MONO_FONT_OPTIONS,
   SANS_FONT_OPTIONS,
   THEME_PRESETS,
 } from '../styles/themes'
-import type { ActiveTab, UserPreferences } from '../types'
+import type { ActiveTab, DictUpdateState, TagDictStatus, UserPreferences } from '../types'
 
 interface SettingsPageProps {
   prefs: UserPreferences
@@ -35,7 +42,23 @@ const FONT_SIZE_PRESETS = [
   { size: 18, label: '18px 超大' },
 ]
 
-type SettingsSectionId = 'appearance' | 'typography' | 'interaction' | 'workflow'
+type SettingsSectionId = 'appearance' | 'typography' | 'dictionary' | 'interaction' | 'workflow'
+
+const DICT_MIRROR_STORAGE_KEY = 'koma.dict.mirrorPrefix.v1'
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+function formatUtcTime(iso: string | null | undefined): string {
+  if (!iso) return '未单独更新'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  return d.toLocaleString('zh-CN', { hour12: false })
+}
 
 const SETTINGS_SECTIONS: Array<{
   id: SettingsSectionId
@@ -46,6 +69,7 @@ const SETTINGS_SECTIONS: Array<{
 }> = [
   { id: 'appearance', label: '配色方案', hint: '13 套深/浅主题', icon: Palette, color: 'var(--tok-pink)' },
   { id: 'typography', label: '字体与字号', hint: '字号、等宽与字体族', icon: TextAa, color: 'var(--tok-cyan)' },
+  { id: 'dictionary', label: '词典与联想', hint: '多词典源与手动更新', icon: BookOpen, color: 'var(--tok-purple)' },
   { id: 'interaction', label: '交互与操作', hint: '右键菜单与习惯', icon: Sliders, color: 'var(--tok-orange)' },
   { id: 'workflow', label: 'ComfyUI 指南', hint: '工作流接入技巧', icon: FlowArrow, color: 'var(--tok-green)' },
 ]
@@ -58,6 +82,117 @@ export function SettingsPage({
   onNotify,
 }: SettingsPageProps) {
   const [activeSection, setActiveSection] = useState<SettingsSectionId>('appearance')
+  const [dictStatus, setDictStatus] = useState<TagDictStatus | null>(null)
+  const [dictLoading, setDictLoading] = useState(false)
+  const [dictReloading, setDictReloading] = useState(false)
+  const [updateState, setUpdateState] = useState<DictUpdateState | null>(null)
+  const [mirrorPrefix, setMirrorPrefix] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem(DICT_MIRROR_STORAGE_KEY) || ''
+    } catch {
+      return ''
+    }
+  })
+
+  const fetchDictStatus = useCallback(async () => {
+    setDictLoading(true)
+    try {
+      const st = await api.getTagDictStatus()
+      setDictStatus(st)
+      setUpdateState(st.update_state)
+    } catch (err) {
+      onNotify(`读取词典状态失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+    } finally {
+      setDictLoading(false)
+    }
+  }, [onNotify])
+
+  useEffect(() => {
+    if (activeSection === 'dictionary' && !dictStatus && !dictLoading) {
+      void fetchDictStatus()
+    }
+  }, [activeSection, dictStatus, dictLoading, fetchDictStatus])
+
+  useEffect(() => {
+    if (!updateState?.updating) return
+    const timer = window.setInterval(async () => {
+      try {
+        const next = await api.getTagDictUpdateStatus()
+        setUpdateState(next)
+        if (!next.updating) {
+          const fresh = await api.getTagDictStatus()
+          setDictStatus(fresh)
+          setUpdateState(fresh.update_state)
+          const okCount = next.results.filter((r) => r.ok).length
+          const failCount = next.results.filter((r) => !r.ok).length
+          if (failCount === 0 && okCount > 0) {
+            onNotify(`词典更新完成：已更新 ${okCount} 个词典源，当前共 ${fresh.entry_count.toLocaleString()} 条标签`, 'success')
+          } else if (okCount > 0 && failCount > 0) {
+            onNotify(`部分词典更新完成（成功 ${okCount} 个，失败 ${failCount} 个）`, 'info')
+          } else {
+            onNotify(`词典更新失败：${next.error || '请检查网络或配置 GitHub 镜像前缀'}`, 'error')
+          }
+        }
+      } catch {
+        // ignore transient polling errors
+      }
+    }, 600)
+    return () => window.clearInterval(timer)
+  }, [updateState?.updating, onNotify])
+
+  const handleSaveMirror = (val: string) => {
+    setMirrorPrefix(val)
+    try {
+      window.localStorage.setItem(DICT_MIRROR_STORAGE_KEY, val)
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  const handleTriggerUpdate = async (sourceIds?: string[]) => {
+    try {
+      const res = await api.updateTagDict({
+        source_ids: sourceIds,
+        mirror_prefix: mirrorPrefix.trim(),
+      })
+      setUpdateState(res.update_state)
+      if (res.already_running) {
+        onNotify('词典正在后台更新中，请稍候…', 'info')
+      } else if (res.started) {
+        onNotify('已开始下载并更新词典，请稍候…', 'info')
+      } else {
+        onNotify(res.error || '无法启动词典更新', 'error')
+      }
+    } catch (err) {
+      onNotify(`启动更新失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+    }
+  }
+
+  const handleReloadDict = async () => {
+    setDictReloading(true)
+    try {
+      const st = await api.reloadTagDict()
+      setDictStatus(st)
+      setUpdateState(st.update_state)
+      onNotify(`已重新加载本地词典，共 ${st.entry_count.toLocaleString()} 条标签`, 'success')
+    } catch (err) {
+      onNotify(`重载词典失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+    } finally {
+      setDictReloading(false)
+    }
+  }
+
+  const handleResetSource = async (sourceId: string, name: string) => {
+    try {
+      const st = await api.resetTagDictSource(sourceId)
+      setDictStatus(st)
+      setUpdateState(st.update_state)
+      onNotify(`已移除「${name}」的手动更新文件，恢复使用内置离线词典`, 'info')
+    } catch (err) {
+      onNotify(`恢复失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+    }
+  }
+
   const darkThemes = THEME_PRESETS.filter((t) => t.mode === 'dark')
   const lightThemes = THEME_PRESETS.filter((t) => t.mode === 'light')
   const activeMeta = getThemeMeta(prefs.theme)
@@ -539,6 +674,221 @@ export function SettingsPage({
                   </button>
                 )
               })}
+            </div>
+          </div>
+        </section>
+        )}
+
+        {/* SECTION: Dictionary & Multi-source Updates */}
+        {activeSection === 'dictionary' && (
+        <section className="surface-card p-4 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold m-0 flex items-center gap-2">
+                <BookOpen size={17} style={{ color: 'var(--tok-purple)' }} />
+                <span>离线大词典与多词源管理</span>
+              </h2>
+              <p className="text-xs m-0 mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                Koma 内置合并了多个热门二次元 Danbooru 中文词典与底模元标签，100% 离线毫秒级检索；你也可以随时手动拉取上游最新词库。
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={Boolean(updateState?.updating)}
+                onClick={() => handleTriggerUpdate()}
+                className="btn-primary px-3 py-1.5 text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <CloudArrowDown size={15} className={updateState?.updating ? 'animate-pulse' : ''} />
+                <span>{updateState?.updating ? '正在更新词典…' : '一键更新全部词典'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={dictReloading || Boolean(updateState?.updating)}
+                onClick={handleReloadDict}
+                className="btn-secondary px-3 py-1.5 text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <ArrowsClockwise size={14} className={dictReloading ? 'animate-spin' : ''} />
+                <span>重载本地词典</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Summary Stats */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div className="p-3 rounded-lg border" style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}>
+              <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>当前已加载词条总数</div>
+              <div className="text-lg font-bold font-mono mt-0.5" style={{ color: 'var(--tok-cyan)' }}>
+                {dictStatus ? dictStatus.entry_count.toLocaleString() : (dictLoading ? '加载中…' : '—')}
+              </div>
+              <div className="text-[10px] mt-0.5" style={{ color: 'var(--text-faint)' }}>
+                含中英双语、同义词与画师原名
+              </div>
+            </div>
+            <div className="p-3 rounded-lg border" style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}>
+              <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>含中文译名 / 同义词</div>
+              <div className="text-lg font-bold font-mono mt-0.5" style={{ color: 'var(--tok-green)' }}>
+                {dictStatus?.zh_entry_count != null ? dictStatus.zh_entry_count.toLocaleString() : '—'}
+              </div>
+              <div className="text-[10px] mt-0.5" style={{ color: 'var(--text-faint)' }}>
+                {dictStatus && dictStatus.entry_count > 0 && dictStatus.zh_entry_count != null
+                  ? `中文覆盖率 ${((dictStatus.zh_entry_count / dictStatus.entry_count) * 100).toFixed(1)}%`
+                  : '其余主要为保留原名的画师标签'}
+              </div>
+            </div>
+            <div className="p-3 rounded-lg border" style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}>
+              <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>已生效词典文件</div>
+              <div className="text-lg font-bold font-mono mt-0.5" style={{ color: 'var(--tok-purple)' }}>
+                {dictStatus ? `${dictStatus.files.length} 个` : '—'}
+              </div>
+              <div className="text-[10px] mt-0.5 truncate font-mono" style={{ color: 'var(--text-faint)' }} title={dictStatus?.files.join(', ')}>
+                {dictStatus?.files.join(' · ') || '—'}
+              </div>
+            </div>
+          </div>
+
+          {/* Live Update Progress Bar */}
+          {updateState?.updating && (
+            <div
+              className="p-3.5 rounded-lg border space-y-2"
+              style={{ backgroundColor: 'var(--bg-surface-hover)', borderColor: 'var(--tok-purple)' }}
+            >
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                  {updateState.phase === 'downloading' && `正在下载：${updateState.current_source_name}`}
+                  {updateState.phase === 'converting' && `正在解析并压缩：${updateState.current_source_name}`}
+                  {updateState.phase === 'reloading' && '正在重载离线词典到内存…'}
+                </span>
+                <span className="font-mono text-[11px]" style={{ color: 'var(--tok-cyan)' }}>
+                  {updateState.phase === 'downloading' && updateState.total_bytes > 0
+                    ? `${formatBytes(updateState.downloaded_bytes)} / ${formatBytes(updateState.total_bytes)} (${updateState.percent}%)`
+                    : `${updateState.percent}%`}
+                </span>
+              </div>
+              <div className="h-2 w-full rounded-full overflow-hidden" style={{ backgroundColor: 'var(--bg-input)' }}>
+                <div
+                  className="h-full transition-all duration-300"
+                  style={{
+                    width: `${Math.max(4, Math.min(100, updateState.percent))}%`,
+                    backgroundColor: 'var(--tok-purple)',
+                  }}
+                />
+              </div>
+              <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                进度：第 {Math.min(updateState.completed_sources + 1, updateState.total_sources)} / {updateState.total_sources} 个词典源 · 更新期间可继续使用工作台
+              </div>
+            </div>
+          )}
+
+          {/* Optional GitHub Mirror Prefix */}
+          <div
+            className="p-3 rounded-lg border flex flex-col sm:flex-row sm:items-center gap-2.5"
+            style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
+          >
+            <div className="text-xs shrink-0">
+              <div className="font-semibold" style={{ color: 'var(--text-primary)' }}>GitHub 加速镜像（可选）</div>
+              <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>直连慢时可填镜像前缀，留空走直连/系统代理</div>
+            </div>
+            <input
+              type="text"
+              value={mirrorPrefix}
+              onChange={(e) => handleSaveMirror(e.target.value)}
+              placeholder="例如 https://gh-proxy.com/ （留空默认直连 raw.githubusercontent.com）"
+              className="input-base flex-1 px-2.5 py-1.5 text-xs font-mono"
+            />
+          </div>
+
+          {/* Multi-source List */}
+          <div className="space-y-2.5">
+            <div className="text-xs font-semibold" style={{ color: 'var(--text-secondary)' }}>
+              词典源列表（按优先级自动合并，高优先级覆盖译名，低优先级补全长尾）
+            </div>
+            {(dictStatus?.sources || []).map((src) => {
+              const isThisUpdating = updateState?.updating && updateState.current_source_id === src.id
+              return (
+                <div
+                  key={src.id}
+                  className="p-3.5 rounded-lg border flex flex-col md:flex-row md:items-center justify-between gap-3"
+                  style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
+                >
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
+                        {src.name}
+                      </span>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded font-mono border" style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}>
+                        {src.repo}
+                      </span>
+                      {src.kind === 'builtin' ? (
+                        <span className="tok-pill tok-green px-1.5 py-0.5 rounded text-[10px]">内置优先</span>
+                      ) : src.using_downloaded ? (
+                        <span className="tok-pill tok-cyan px-1.5 py-0.5 rounded text-[10px]">已手动更新</span>
+                      ) : (
+                        <span className="tok-pill tok-purple px-1.5 py-0.5 rounded text-[10px]">已内置离线合并版</span>
+                      )}
+                    </div>
+                    <p className="text-[11px] m-0 leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                      {src.description}
+                    </p>
+                    <div className="flex items-center gap-3 flex-wrap text-[10px] font-mono" style={{ color: 'var(--text-faint)' }}>
+                      {src.entry_count != null && <span>词条: {src.entry_count.toLocaleString()}</span>}
+                      {src.size_bytes > 0 && <span>体积: {formatBytes(src.size_bytes)}</span>}
+                      {src.updatable && <span>上次更新: {formatUtcTime(src.updated_at)}</span>}
+                    </div>
+                    {src.last_error && (
+                      <div className="text-[11px] flex items-center gap-1 mt-1" style={{ color: 'var(--tok-red)' }}>
+                        <WarningCircle size={13} className="shrink-0" />
+                        <span className="truncate" title={src.last_error}>上次更新失败：{src.last_error}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  {src.updatable && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={Boolean(updateState?.updating)}
+                        onClick={() => handleTriggerUpdate([src.id])}
+                        className="btn-secondary px-2.5 py-1.5 text-xs inline-flex items-center gap-1 disabled:opacity-50"
+                      >
+                        <CloudArrowDown size={14} className={isThisUpdating ? 'animate-pulse' : ''} />
+                        <span>{isThisUpdating ? '更新中…' : '更新此词典'}</span>
+                      </button>
+                      {src.using_downloaded && (
+                        <button
+                          type="button"
+                          disabled={Boolean(updateState?.updating)}
+                          onClick={() => handleResetSource(src.id, src.name)}
+                          className="btn-secondary px-2 py-1.5 text-xs inline-flex items-center gap-1 disabled:opacity-50"
+                          title="删除手动下载的覆盖文件，恢复使用内置离线词典"
+                        >
+                          <Trash size={13} />
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+
+          {/* Custom Local CSV Hint */}
+          <div
+            className="p-3 rounded-lg border flex items-start gap-2.5 text-[11px]"
+            style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+          >
+            <FolderOpen size={16} className="shrink-0 mt-0.5" style={{ color: 'var(--tok-yellow)' }} />
+            <div className="space-y-0.5 min-w-0">
+              <div className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                支持自定义扩展词典（最高优先级）
+              </div>
+              <div>
+                可将任意 <code className="font-mono">.csv</code> 或 <code className="font-mono">.csv.gz</code> 词典（支持 2 列 / 4 列 / wangjue520 9 列格式）放入：
+                <code className="font-mono ml-1 px-1.5 py-0.5 rounded" style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--tok-cyan)' }}>
+                  {dictStatus?.user_dict_dir || 'data/dict'}
+                </code>
+                ，然后点击右上角「重载本地词典」即可立即生效。
+              </div>
             </div>
           </div>
         </section>

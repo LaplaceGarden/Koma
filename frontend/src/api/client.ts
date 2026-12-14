@@ -14,6 +14,8 @@ import type {
   StorageStats,
   SystemStatus,
   TagCategory,
+  TagDictStatus,
+  DictUpdateState,
   WatchedFolder,
 } from '../types'
 
@@ -220,10 +222,21 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  getTagDictStatus: () =>
-    request<{ loaded: boolean; entry_count: number; files: string[]; dict_dir: string }>('/api/tags/dict/status'),
+  getTagDictStatus: () => request<TagDictStatus>('/api/tags/dict/status'),
+  reloadTagDict: () => request<TagDictStatus>('/api/tags/dict/reload', { method: 'POST' }),
+  updateTagDict: (body?: { source_ids?: string[]; mirror_prefix?: string }) =>
+    request<{ started: boolean; already_running?: boolean; error?: string; update_state: DictUpdateState }>(
+      '/api/tags/dict/update',
+      {
+        method: 'POST',
+        body: JSON.stringify(body ?? {}),
+      },
+    ),
+  getTagDictUpdateStatus: () => request<DictUpdateState>('/api/tags/dict/update-status'),
+  resetTagDictSource: (sourceId: string) =>
+    request<TagDictStatus>(`/api/tags/dict/sources/${encodeURIComponent(sourceId)}`, { method: 'DELETE' }),
   searchTagDict: (q: string, limit = 12) =>
-    request<Array<{ tag: string; zh: string; zh_all: string; rank: number }>>(
+    request<Array<{ tag: string; zh: string; zh_all: string; category?: number; category_label?: string; post_count?: number; rank: number }>>(
       `/api/tags/dict/search?q=${encodeURIComponent(q)}&limit=${limit}`,
     ),
   lookupTagDict: (texts: string[]) =>

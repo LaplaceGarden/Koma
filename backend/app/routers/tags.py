@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
 from ..db import db_session, utc_now
+from ..dict_updater import dict_update_manager
 from ..metadata_parser import parse_weighted_prompt_tags
 from ..tag_dict import tag_dictionary
 from ..schemas import (
@@ -45,15 +46,20 @@ def _serialize_preset(row: Any) -> dict[str, Any]:
     }
 
 
-# ---------- Offline Local Dictionary (Danbooru EN <-> ZH) ----------
+# ---------- Offline Local Dictionary (Multi-source Danbooru EN <-> ZH) ----------
 
 class DictLookupRequest(BaseModel):
     texts: list[str]
 
 
+class DictUpdateRequest(BaseModel):
+    source_ids: list[str] | None = None
+    mirror_prefix: str = ""
+
+
 @router.get("/dict/status")
 def dict_status() -> dict[str, Any]:
-    return tag_dictionary.status()
+    return dict_update_manager.full_status()
 
 
 @router.get("/dict/search")
@@ -68,7 +74,29 @@ def dict_lookup(payload: DictLookupRequest) -> dict[str, str]:
 
 @router.post("/dict/reload")
 def dict_reload() -> dict[str, Any]:
-    return tag_dictionary.reload()
+    tag_dictionary.reload()
+    return dict_update_manager.full_status()
+
+
+@router.post("/dict/update")
+def dict_update(payload: DictUpdateRequest) -> dict[str, Any]:
+    return dict_update_manager.start_update(
+        source_ids=payload.source_ids,
+        mirror_prefix=payload.mirror_prefix,
+    )
+
+
+@router.get("/dict/update-status")
+def dict_update_status() -> dict[str, Any]:
+    return dict_update_manager.get_update_state()
+
+
+@router.delete("/dict/sources/{source_id}")
+def dict_reset_source(source_id: str) -> dict[str, Any]:
+    try:
+        return dict_update_manager.reset_source(source_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 # ---------- Categories CRUD ----------

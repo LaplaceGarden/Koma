@@ -415,4 +415,65 @@ export interface StudioDraftPayload {
   loras?: LoraItem[]
 }
 
+export interface DictSourceInfo {
+  id: string
+  name: string
+  repo: string
+  repo_url: string
+  description: string
+  kind: 'builtin' | 'online'
+  updatable: boolean
+  local_file: string
+  format: string
+  url: string
+  installed: boolean
+  using_downloaded: boolean
+  size_bytes: number
+  entry_count: number | null
+  updated_at: string | null
+  last_error: string
+}
+
+export interface DictUpdateResultItem {
+  id: string
+  name: string
+  ok: boolean
+  entry_count: number
+  updated_at: string | null
+  error: string
+}
+
+export interface DictUpdateState {
+  updating: boolean
+  phase: 'idle' | 'downloading' | 'converting' | 'reloading' | 'done' | 'error'
+  current_source_id: string
+  current_source_name: string
+  completed_sources: number
+  total_sources: number
+  downloaded_bytes: number
+  total_bytes: number
+  percent: number
+  started_at: string | null
+  finished_at: string | null
+  results: DictUpdateResultItem[]
+  error: string
+}
+
+export interface TagDictStatus {
+  loaded: boolean
+  entry_count: number
+  zh_entry_count?: number
+  files: string[]
+  file_stats?: Array<{
+    file: string
+    dir: string
+    added_count: number
+    size_bytes: number
+  }>
+  dict_dir: string
+  user_dict_dir: string
+  sources: DictSourceInfo[]
+  update_state: DictUpdateState
+}
+
 export type ActiveTab = 'studio' | 'tags' | 'artifacts' | 'system' | 'settings' | 'guide'

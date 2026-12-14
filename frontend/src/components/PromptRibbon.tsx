@@ -18,7 +18,27 @@ interface DictSuggestion {
   tag: string
   zh: string
   zh_all: string
+  category?: number
+  category_label?: string
+  post_count?: number
+  local_color?: ColorToken
   rank: number
+}
+
+const DICT_CATEGORY_STYLE: Record<number, { label: string; cls: string }> = {
+  0: { label: '通用', cls: 'tok-cyan' },
+  1: { label: '画师', cls: 'tok-red' },
+  3: { label: '作品', cls: 'tok-purple' },
+  4: { label: '角色', cls: 'tok-green' },
+  5: { label: '元标签', cls: 'tok-orange' },
+}
+
+function formatPostCount(count?: number): string {
+  if (!count || count <= 0) return ''
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`
+  if (count >= 10_000) return `${Math.round(count / 1_000)}K`
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}K`
+  return String(count)
 }
 
 interface PromptRibbonProps {
@@ -110,6 +130,8 @@ export function PromptRibbon({
           tag: tag.text,
           zh: tag.label_zh || '',
           zh_all: tag.label_zh || '',
+          category_label: tag.category_name || '词库',
+          local_color: tag.color_token,
           rank: -1,
           _score: scoreMatch(k, zhLower, true),
         })
@@ -627,6 +649,14 @@ export function PromptRibbon({
             >
               {suggestions.map((sug, i) => {
                 const isActive = i === activeSugIdx
+                const catMeta = sug.category !== undefined ? DICT_CATEGORY_STYLE[sug.category] : undefined
+                const badgeLabel = catMeta?.label || sug.category_label || ''
+                const badgeCls = catMeta
+                  ? catMeta.cls
+                  : sug.local_color
+                    ? COLOR_CLASS[sug.local_color]
+                    : 'tok-cyan'
+                const countStr = formatPostCount(sug.post_count)
                 return (
                   <button
                     key={`${sug.tag}-${sug.rank}`}
@@ -636,17 +666,39 @@ export function PromptRibbon({
                       insertSuggestion(sug)
                     }}
                     onMouseEnter={() => setActiveSugIdx(i)}
-                    className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-3 text-xs transition-colors"
+                    className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-2.5 text-xs transition-colors"
                     style={{
                       backgroundColor: isActive ? 'var(--bg-surface-hover)' : 'transparent',
                     }}
                   >
-                    <span className="font-mono font-medium truncate" style={{ color: 'var(--text-primary)' }}>
-                      {sug.tag}
-                    </span>
-                    <span className="text-[11px] truncate shrink-0 max-w-[45%]" style={{ color: 'var(--text-muted)' }}>
-                      {sug.zh}
-                    </span>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {badgeLabel && (
+                        <span
+                          className={`tok-pill ${badgeCls} px-1.5 py-0.5 rounded text-[10px] leading-none shrink-0 font-medium`}
+                        >
+                          {badgeLabel}
+                        </span>
+                      )}
+                      <span className="font-mono font-medium truncate" style={{ color: 'var(--text-primary)' }}>
+                        {sug.tag}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0 max-w-[48%]">
+                      {sug.zh && (
+                        <span className="text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>
+                          {sug.zh}
+                        </span>
+                      )}
+                      {countStr && (
+                        <span
+                          className="text-[10px] font-mono shrink-0"
+                          style={{ color: 'var(--text-faint)' }}
+                          title={`Danbooru 图数：${sug.post_count?.toLocaleString()}`}
+                        >
+                          {countStr}
+                        </span>
+                      )}
+                    </div>
                   </button>
                 )
               })}
