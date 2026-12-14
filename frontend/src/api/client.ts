@@ -70,17 +70,26 @@ export function formatBytes(bytes: number): string {
   return `${val >= 100 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`
 }
 
+function escapePromptParens(text: string): string {
+  return text.replace(/(?<!\\)([()])/g, '\\$1')
+}
+
+function unescapePromptParens(text: string): string {
+  return text.replace(/\\\(/g, '(').replace(/\\\)/g, ')')
+}
+
 export function composePromptString(tags: PromptTagChip[], naturalPrompt = ''): string {
   const parts: string[] = []
   for (const t of tags) {
     if (t.muted) continue
     const text = t.text.trim()
     if (!text) continue
+    const escaped = escapePromptParens(text)
     const w = Number(t.weight ?? 1)
     if (Math.abs(w - 1) >= 0.01) {
-      parts.push(`(${text}:${Number(w.toFixed(2))})`)
+      parts.push(`(${escaped}:${Number(w.toFixed(2))})`)
     } else {
-      parts.push(text)
+      parts.push(escaped)
     }
   }
   const tagStr = parts.join(', ')
@@ -89,12 +98,36 @@ export function composePromptString(tags: PromptTagChip[], naturalPrompt = ''): 
   return tagStr || nat
 }
 
+const EMOTICON_PAREN_PREFIXES = new Set([
+  ':', ';', '=', ':-', ';-', '=-', '>:', '>;', '>:-', '>;-', '8', '8-', '^', '>',
+])
+
+function isEmoticonParen(text: string, idx: number): boolean {
+  if (idx <= 0) return false
+  if (idx + 1 < text.length && !', \t'.includes(text[idx + 1])) return false
+  let start = idx - 1
+  while (start > 0 && !', \t'.includes(text[start - 1])) {
+    start--
+  }
+  return EMOTICON_PAREN_PREFIXES.has(text.slice(start, idx))
+}
+
 function hasOuterWrappingParens(text: string): boolean {
   if (text.length < 3 || !text.startsWith('(') || !text.endsWith(')')) return false
   let depth = 0
+  let escaped = false
   for (let i = 0; i < text.length; i++) {
-    if (text[i] === '(') depth++
-    else if (text[i] === ')') {
+    const ch = text[i]
+    if (escaped) {
+      escaped = false
+      continue
+    }
+    if (ch === '\\') {
+      escaped = true
+      continue
+    }
+    if (ch === '(') depth++
+    else if (ch === ')') {
       depth--
       if (depth === 0 && i < text.length - 1) return false
     }
@@ -122,15 +155,42 @@ export function parseRawPromptToChips(
   polarity?: 'positive' | 'negative',
 ): PromptTagChip[] {
   if (!raw.trim()) return []
+  const normalized = raw.replace(/\r?\n/g, ',')
+  const n = normalized.length
+  const escapedFlags = new Array<boolean>(n).fill(false)
+  let esc = false
+  for (let i = 0; i < n; i++) {
+    if (esc) {
+      escapedFlags[i] = true
+      esc = false
+    } else if (normalized[i] === '\\') {
+      esc = true
+    }
+  }
+  const matchedParens = new Array<boolean>(n).fill(false)
+  const openStack: number[] = []
+  for (let i = 0; i < n; i++) {
+    const ch = normalized[i]
+    if (escapedFlags[i] || ((ch === '(' || ch === ')') && isEmoticonParen(normalized, i))) continue
+    if (ch === '(') {
+      openStack.push(i)
+    } else if (ch === ')' && openStack.length > 0) {
+      const openIdx = openStack.pop()!
+      matchedParens[openIdx] = true
+      matchedParens[i] = true
+    }
+  }
+
   const tokens: string[] = []
   let buf = ''
   let depth = 0
-  for (const ch of raw.replace(/\r?\n/g, ',')) {
-    if (ch === '(') {
+  for (let i = 0; i < n; i++) {
+    const ch = normalized[i]
+    if (matchedParens[i] && ch === '(') {
       depth++
       buf += ch
-    } else if (ch === ')') {
-      depth = Math.max(0, depth - 1)
+    } else if (matchedParens[i] && ch === ')') {
+      depth--
       buf += ch
     } else if (ch === ',' && depth === 0) {
       if (buf.trim()) tokens.push(buf.trim())
@@ -159,7 +219,7 @@ export function parseRawPromptToChips(
         weight *= 1.1
       }
     }
-    text = text.replace(/\s+/g, ' ').trim()
+    text = unescapePromptParens(text).replace(/\s+/g, ' ').trim()
     if (!text) continue
     const k = text.toLowerCase()
     if (seen.has(k)) continue

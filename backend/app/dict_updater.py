@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import csv
 import gzip
+import ipaddress
 import json
 import os
+import socket
 import sqlite3
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -17,6 +20,7 @@ from .config import BUILTIN_DICT_DIR, DICT_DIR
 from .tag_dict import CATEGORY_NAME_TO_ID, tag_dictionary
 
 SOURCES_META_FILE = "sources_meta.json"
+MAX_DOWNLOAD_BYTES = 128 * 1024 * 1024  # 128 MB safety cap per dictionary file
 
 
 def _utc_now() -> str:
@@ -88,14 +92,76 @@ def _save_meta(meta: dict[str, dict[str, Any]]) -> None:
     os.replace(tmp, p)
 
 
-def _apply_mirror(url: str, mirror_prefix: str) -> str:
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _is_forbidden_resolved_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    # Allow Clash / Mihomo / Sing-box TUN Fake-IP range (RFC 2544) when resolved from a domain name
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP_NET:
+        return False
+    return not ip.is_global
+
+
+def _is_forbidden_host(host: str) -> bool:
+    h = (host or "").strip().lower().rstrip(".")
+    if not h or h in ("localhost", "ip6-localhost", "ip6-loopback") or h.endswith(".local") or h.endswith(".internal"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        return not ip.is_global
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(h, None, type=socket.SOCK_STREAM)
+        for info in infos:
+            addr = info[4][0]
+            ip = ipaddress.ip_address(addr)
+            if _is_forbidden_resolved_ip(ip):
+                return True
+    except socket.gaierror:
+        # Allow DNS errors to fail naturally during HTTP connect (e.g. when using an HTTP proxy)
+        return False
+    return False
+
+
+def validate_mirror_prefix(mirror_prefix: str) -> str:
+    """Validate optional GitHub mirror prefix to prevent SSRF against loopback/private networks."""
     prefix = mirror_prefix.strip()
     if not prefix:
-        return url
-    if not prefix.startswith(("http://", "https://")):
+        return ""
+    if "://" not in prefix:
         prefix = "https://" + prefix
+    parsed = urlparse(prefix)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("镜像前缀仅支持 http:// 或 https:// 协议")
+    if not parsed.hostname:
+        raise ValueError("镜像前缀缺少有效域名")
+    if parsed.username or parsed.password:
+        raise ValueError("镜像前缀不允许包含认证凭据")
+    if parsed.query or parsed.fragment:
+        raise ValueError("镜像前缀不允许包含查询参数或锚点")
+    if _is_forbidden_host(parsed.hostname):
+        raise ValueError("镜像前缀不允许指向本机或内网地址")
     if not prefix.endswith("/"):
         prefix += "/"
+    return prefix
+
+
+def _validate_request_url_hook(request: httpx.Request) -> None:
+    scheme = (request.url.scheme or "").lower()
+    host = request.url.host or ""
+    if scheme not in ("http", "https") or _is_forbidden_host(host):
+        raise ValueError(f"已拦截不安全的下载目标地址: {request.url.host}")
+
+
+def _apply_mirror(url: str, mirror_prefix: str) -> str:
+    prefix = validate_mirror_prefix(mirror_prefix)
+    if not prefix:
+        return url
     return f"{prefix}{url}"
 
 
@@ -114,7 +180,11 @@ def convert_wangjue520_csv_to_gz(src_csv: Path, dst_gz: Path) -> int:
                 if not row:
                     continue
                 tag = row[0].strip()
-                if not tag or tag in ("标签", "tag", "name") and len(row) >= 2 and row[1].strip() in ("提示词写法", "category"):
+                if not tag or (
+                    tag in ("标签", "tag", "name")
+                    and len(row) >= 2
+                    and row[1].strip() in ("提示词写法", "category", "zh", "cn_name")
+                ):
                     continue
                 if len(row) < 6:
                     continue
@@ -126,7 +196,8 @@ def convert_wangjue520_csv_to_gz(src_csv: Path, dst_gz: Path) -> int:
                 zh_all = "|".join(p for p in (zh_main, zh_syn) if p)
                 writer.writerow([tag, cat, post_count, zh_all])
                 count += 1
-        os.replace(tmp_gz, dst_gz)
+        with tag_dictionary.lock:
+            os.replace(tmp_gz, dst_gz)
     finally:
         if tmp_gz.exists():
             try:
@@ -140,7 +211,7 @@ def convert_ffdkj_sqlite_to_gz(src_sqlite: Path, dst_gz: Path) -> int:
     """Convert ffdkj SQLite database into compact 4-column gzipped CSV (tag,category,post_count,zh)."""
     count = 0
     tmp_gz = dst_gz.with_name(dst_gz.name + ".tmp")
-    conn = sqlite3.connect(f"file:{src_sqlite}?mode=ro", uri=True)
+    conn = sqlite3.connect(str(src_sqlite))
     try:
         tables = [
             r[0]
@@ -181,7 +252,8 @@ def convert_ffdkj_sqlite_to_gz(src_sqlite: Path, dst_gz: Path) -> int:
                 zh = str(cn_name or "").strip()
                 writer.writerow([tag, cat_int, cnt_int, zh])
                 count += 1
-        os.replace(tmp_gz, dst_gz)
+        with tag_dictionary.lock:
+            os.replace(tmp_gz, dst_gz)
     finally:
         conn.close()
         if tmp_gz.exists():
@@ -261,6 +333,8 @@ class DictUpdateManager:
         return base
 
     def start_update(self, source_ids: list[str] | None = None, mirror_prefix: str = "") -> dict[str, Any]:
+        # Validate mirror_prefix upfront before acquiring worker thread
+        validated_mirror = validate_mirror_prefix(mirror_prefix)
         with self._lock:
             if self._state["updating"]:
                 return {"started": False, "already_running": True, "update_state": self.get_update_state()}
@@ -291,7 +365,7 @@ class DictUpdateManager:
 
             t = threading.Thread(
                 target=self._run_update_worker,
-                args=(targets, mirror_prefix),
+                args=(targets, validated_mirror),
                 daemon=True,
                 name="koma-dict-updater",
             )
@@ -300,7 +374,6 @@ class DictUpdateManager:
 
     def _run_update_worker(self, targets: list[dict[str, Any]], mirror_prefix: str) -> None:
         DICT_DIR.mkdir(parents=True, exist_ok=True)
-        meta = _load_meta()
         results: list[dict[str, Any]] = []
         any_succeeded = False
 
@@ -324,17 +397,25 @@ class DictUpdateManager:
 
             try:
                 timeout = httpx.Timeout(connect=20.0, read=180.0, write=30.0, pool=20.0)
-                with httpx.Client(follow_redirects=True, timeout=timeout) as client:
+                with httpx.Client(
+                    follow_redirects=True,
+                    timeout=timeout,
+                    event_hooks={"request": [_validate_request_url_hook]},
+                ) as client:
                     with client.stream("GET", download_url, headers={"User-Agent": "Koma-DictUpdater/1.0"}) as resp:
                         resp.raise_for_status()
                         total = int(resp.headers.get("content-length") or 0)
+                        if total > MAX_DOWNLOAD_BYTES:
+                            raise ValueError(f"词典文件过大（超过 {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB 上限）")
                         downloaded = 0
                         with tmp_raw.open("wb") as f:
                             for chunk in resp.iter_bytes(chunk_size=65536):
                                 if not chunk:
                                     continue
-                                f.write(chunk)
                                 downloaded += len(chunk)
+                                if downloaded > MAX_DOWNLOAD_BYTES:
+                                    raise ValueError(f"下载体积超过 {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB 安全上限，已中止")
+                                f.write(chunk)
                                 pct = int(downloaded * 100 / total) if total > 0 else 0
                                 with self._lock:
                                     self._state["downloaded_bytes"] = downloaded
@@ -356,13 +437,15 @@ class DictUpdateManager:
                     raise ValueError("下载的词典文件为空或解析失败")
 
                 now = _utc_now()
-                meta[sid] = {
-                    "updated_at": now,
-                    "entry_count": entry_count,
-                    "file_size": dst_gz.stat().st_size,
-                    "last_error": "",
-                }
-                _save_meta(meta)
+                with self._lock:
+                    meta = _load_meta()
+                    meta[sid] = {
+                        "updated_at": now,
+                        "entry_count": entry_count,
+                        "file_size": dst_gz.stat().st_size,
+                        "last_error": "",
+                    }
+                    _save_meta(meta)
                 any_succeeded = True
                 results.append({
                     "id": sid,
@@ -374,10 +457,12 @@ class DictUpdateManager:
                 })
             except Exception as exc:
                 err_msg = str(exc) or exc.__class__.__name__
-                prev = meta.get(sid, {})
-                prev["last_error"] = err_msg
-                meta[sid] = prev
-                _save_meta(meta)
+                with self._lock:
+                    meta = _load_meta()
+                    prev = meta.get(sid, {})
+                    prev["last_error"] = err_msg
+                    meta[sid] = prev
+                    _save_meta(meta)
                 results.append({
                     "id": sid,
                     "name": sname,
@@ -414,13 +499,17 @@ class DictUpdateManager:
         src = SOURCE_BY_ID.get(source_id)
         if not src or not src["updatable"]:
             raise ValueError("指定的词典源不可重置")
-        p = DICT_DIR / src["local_file"]
-        if p.exists():
-            p.unlink()
-        meta = _load_meta()
-        if source_id in meta:
-            del meta[source_id]
-            _save_meta(meta)
+        with self._lock:
+            if self._state["updating"]:
+                raise RuntimeError("词典正在更新中，请等待更新完成后再重置")
+            p = DICT_DIR / src["local_file"]
+            with tag_dictionary.lock:
+                if p.exists():
+                    p.unlink()
+            meta = _load_meta()
+            if source_id in meta:
+                del meta[source_id]
+                _save_meta(meta)
         tag_dictionary.reload()
         return self.full_status()
 

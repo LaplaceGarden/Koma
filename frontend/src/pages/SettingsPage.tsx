@@ -16,7 +16,7 @@ import {
   Trash,
   WarningCircle,
 } from '@phosphor-icons/react'
-import { api } from '../api/client'
+import { api, formatBytes } from '../api/client'
 import {
   getThemeMeta,
   MONO_FONT_OPTIONS,
@@ -45,13 +45,6 @@ const FONT_SIZE_PRESETS = [
 type SettingsSectionId = 'appearance' | 'typography' | 'dictionary' | 'interaction' | 'workflow'
 
 const DICT_MIRROR_STORAGE_KEY = 'koma.dict.mirrorPrefix.v1'
-
-function formatBytes(bytes: number): string {
-  if (!bytes || bytes <= 0) return '0 B'
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
-}
 
 function formatUtcTime(iso: string | null | undefined): string {
   if (!iso) return '未单独更新'
@@ -115,16 +108,25 @@ export function SettingsPage({
 
   useEffect(() => {
     if (!updateState?.updating) return
-    const timer = window.setInterval(async () => {
+    let cancelled = false
+    let timerId: number | undefined
+
+    const poll = async () => {
+      if (cancelled) return
       try {
         const next = await api.getTagDictUpdateStatus()
+        if (cancelled) return
         setUpdateState(next)
         if (!next.updating) {
           const fresh = await api.getTagDictStatus()
+          if (cancelled) return
           setDictStatus(fresh)
           setUpdateState(fresh.update_state)
           const okCount = next.results.filter((r) => r.ok).length
           const failCount = next.results.filter((r) => !r.ok).length
+          if (okCount > 0) {
+            window.dispatchEvent(new Event('koma:dict-updated'))
+          }
           if (failCount === 0 && okCount > 0) {
             onNotify(`词典更新完成：已更新 ${okCount} 个词典源，当前共 ${fresh.entry_count.toLocaleString()} 条标签`, 'success')
           } else if (okCount > 0 && failCount > 0) {
@@ -132,12 +134,21 @@ export function SettingsPage({
           } else {
             onNotify(`词典更新失败：${next.error || '请检查网络或配置 GitHub 镜像前缀'}`, 'error')
           }
+          return
         }
       } catch {
         // ignore transient polling errors
       }
-    }, 600)
-    return () => window.clearInterval(timer)
+      if (!cancelled) {
+        timerId = window.setTimeout(poll, 600)
+      }
+    }
+
+    timerId = window.setTimeout(poll, 600)
+    return () => {
+      cancelled = true
+      if (timerId !== undefined) window.clearTimeout(timerId)
+    }
   }, [updateState?.updating, onNotify])
 
   const handleSaveMirror = (val: string) => {
@@ -174,6 +185,7 @@ export function SettingsPage({
       const st = await api.reloadTagDict()
       setDictStatus(st)
       setUpdateState(st.update_state)
+      window.dispatchEvent(new Event('koma:dict-updated'))
       onNotify(`已重新加载本地词典，共 ${st.entry_count.toLocaleString()} 条标签`, 'success')
     } catch (err) {
       onNotify(`重载词典失败：${err instanceof Error ? err.message : String(err)}`, 'error')
@@ -187,6 +199,7 @@ export function SettingsPage({
       const st = await api.resetTagDictSource(sourceId)
       setDictStatus(st)
       setUpdateState(st.update_state)
+      window.dispatchEvent(new Event('koma:dict-updated'))
       onNotify(`已移除「${name}」的手动更新文件，恢复使用内置离线词典`, 'info')
     } catch (err) {
       onNotify(`恢复失败：${err instanceof Error ? err.message : String(err)}`, 'error')
