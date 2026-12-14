@@ -41,6 +41,18 @@ function formatPostCount(count?: number): string {
   return String(count)
 }
 
+function normalizeTagDedupKey(text: string): string {
+  // Normalize word-separating underscores to spaces (e.g. "long_hair" == "long hair",
+  // "furina_(genshin_impact)" == "furina (genshin impact)"),
+  // while preserving emoticon underscores like ">_<", "^_^", "o_o".
+  return text
+    .trim()
+    .toLowerCase()
+    .replace(/([a-z0-9)]{2,})_+(?=[a-z0-9(])/g, '$1 ')
+    .replace(/([a-z0-9)])_+(?=[a-z0-9(]{2,})/g, '$1 ')
+    .replace(/\s+/g, ' ')
+}
+
 interface PromptRibbonProps {
   title: string
   polarity: 'positive' | 'negative'
@@ -84,6 +96,11 @@ export function PromptRibbon({
   const [dropdownOpen, setDropdownOpen] = useState(false)
   const [dragIndex, setDragIndex] = useState<number | null>(null)
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null)
+  const [dictZhMap, setDictZhMap] = useState<Record<string, string>>({})
+  const [dictVersion, setDictVersion] = useState(0)
+  const dictCheckedRef = useRef<Set<string>>(new Set())
+  const dictInFlightRef = useRef<Set<string>>(new Set())
+  const mountedRef = useRef(true)
   const searchReqRef = useRef(0)
   const rawSnapshotRef = useRef<Map<string, PromptTagChip>>(new Map())
 
@@ -97,6 +114,59 @@ export function PromptRibbon({
   }
 
   const fallbackColor: ColorToken = polarity === 'negative' ? 'red' : 'cyan'
+
+  useEffect(() => {
+    mountedRef.current = true
+    const onDictUpdated = () => {
+      dictCheckedRef.current.clear()
+      dictInFlightRef.current.clear()
+      setDictZhMap({})
+      setDictVersion((v) => v + 1)
+    }
+    window.addEventListener('koma:dict-updated', onDictUpdated)
+    return () => {
+      mountedRef.current = false
+      window.removeEventListener('koma:dict-updated', onDictUpdated)
+    }
+  }, [])
+
+  // Batch-backfill Chinese translations from the 342k offline dictionary for pasted/imported chips
+  useEffect(() => {
+    const missing: string[] = []
+    for (const chip of chips) {
+      if (chip.label_zh) continue
+      const libMatch = lookupPromptTag(tagLookup, chip.text, polarity)
+      if (libMatch?.label_zh) continue
+      const key = chip.text.trim()
+      if (!key || dictCheckedRef.current.has(key) || dictInFlightRef.current.has(key)) continue
+      missing.push(key)
+    }
+    if (missing.length === 0) return
+
+    const batch = missing.slice(0, 500)
+    for (const k of batch) dictInFlightRef.current.add(k)
+
+    api
+      .lookupTagDict(batch)
+      .then((res) => {
+        // Mark as checked only after a real response arrives (safe under StrictMode & rapid chip edits)
+        for (const k of batch) dictCheckedRef.current.add(k)
+        if (!mountedRef.current) return
+        const entries = Object.entries(res).filter(([, zh]) => Boolean(zh))
+        if (entries.length === 0) return
+        setDictZhMap((prev) => {
+          const next = { ...prev }
+          for (const [k, zh] of entries) next[k] = zh
+          return next
+        })
+      })
+      .catch(() => {
+        // Transient error: leave unchecked so next render can retry
+      })
+      .finally(() => {
+        for (const k of batch) dictInFlightRef.current.delete(k)
+      })
+  }, [chips, tagLookup, polarity, dictVersion])
 
   useEffect(() => {
     const q = inputValue.trim()
@@ -154,19 +224,27 @@ export function PromptRibbon({
         .searchTagDict(q, 12)
         .then((res) => {
           if (searchReqRef.current !== reqId) return
-          const merged: Array<DictSuggestion & { _score: number }> = [...topLocal]
-          const seen = new Set(topLocal.map((item) => item.tag.toLowerCase()))
-          for (const item of res) {
+          // Preserve backend's exact -> prefix -> contains ranking (including Chinese synonyms in zh_all).
+          // Prioritize exact & prefix hits from user's personal tag library, then keep backend order intact.
+          const merged: DictSuggestion[] = []
+          const seen = new Set<string>()
+          const pushUnique = (item: DictSuggestion) => {
             const k = item.tag.toLowerCase()
-            if (!seen.has(k)) {
-              seen.add(k)
-              merged.push({
-                ...item,
-                _score: scoreMatch(k, (item.zh || '').toLowerCase(), false),
-              })
-            }
+            if (seen.has(k)) return
+            seen.add(k)
+            merged.push(item)
           }
-          merged.sort((a, b) => a._score - b._score || a.rank - b.rank)
+
+          for (const item of topLocal) {
+            if (item._score <= 2) pushUnique(item)
+          }
+          for (const item of res) {
+            pushUnique(item)
+          }
+          for (const item of topLocal) {
+            pushUnique(item)
+          }
+
           const finalList = merged.slice(0, 12)
           setSuggestions(finalList)
           setActiveSugIdx(finalList.length > 0 ? 0 : -1)
@@ -183,8 +261,8 @@ export function PromptRibbon({
   }, [inputValue, tagLookup, polarity])
 
   const insertSuggestion = (sug: DictSuggestion) => {
-    const existingKeys = new Set(chips.map((c) => c.text.toLowerCase()))
-    if (!existingKeys.has(sug.tag.toLowerCase())) {
+    const existingKeys = new Set(chips.map((c) => normalizeTagDedupKey(c.text)))
+    if (!existingKeys.has(normalizeTagDedupKey(sug.tag))) {
       const libMatch = lookupPromptTag(tagLookup, sug.tag, polarity)
       onChange([
         ...chips,
@@ -208,12 +286,13 @@ export function PromptRibbon({
     if (!trimmed) return
     const parsed = parseRawPromptToChips(trimmed, tagLookup, polarity)
     if (!parsed.length) return
-    const existingKeys = new Set(chips.map((c) => c.text.toLowerCase()))
+    const existingKeys = new Set(chips.map((c) => normalizeTagDedupKey(c.text)))
     const merged = [...chips]
     for (const item of parsed) {
-      if (!existingKeys.has(item.text.toLowerCase())) {
+      const k = normalizeTagDedupKey(item.text)
+      if (!existingKeys.has(k)) {
         merged.push(item)
-        existingKeys.add(item.text.toLowerCase())
+        existingKeys.add(k)
       }
     }
     onChange(merged)
@@ -264,7 +343,10 @@ export function PromptRibbon({
             if (res.length > 0) insertSuggestion(res[0])
             else addFromInput()
           })
-          .catch(() => addFromInput())
+          .catch(() => {
+            if (searchReqRef.current !== reqId) return
+            addFromInput()
+          })
         return
       }
       addFromInput()
@@ -429,7 +511,7 @@ export function PromptRibbon({
           {chips.map((chip, idx) => {
             const libMatch = lookupPromptTag(tagLookup, chip.text, polarity)
             const tok = chip.color_token || libMatch?.color_token || fallbackColor
-            const zh = chip.label_zh || libMatch?.label_zh
+            const zh = chip.label_zh || libMatch?.label_zh || dictZhMap[chip.text.trim()]
             const hasWeight = Math.abs(chip.weight - 1.0) >= 0.01
             const isDragging = dragIndex === idx
             const isDropTarget = dragIndex !== null && dragOverIndex === idx && dragIndex !== idx

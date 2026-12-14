@@ -80,10 +80,13 @@ def dict_reload() -> dict[str, Any]:
 
 @router.post("/dict/update")
 def dict_update(payload: DictUpdateRequest) -> dict[str, Any]:
-    return dict_update_manager.start_update(
-        source_ids=payload.source_ids,
-        mirror_prefix=payload.mirror_prefix,
-    )
+    try:
+        return dict_update_manager.start_update(
+            source_ids=payload.source_ids,
+            mirror_prefix=payload.mirror_prefix,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/dict/update-status")
@@ -95,6 +98,8 @@ def dict_update_status() -> dict[str, Any]:
 def dict_reset_source(source_id: str) -> dict[str, Any]:
     try:
         return dict_update_manager.reset_source(source_id)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

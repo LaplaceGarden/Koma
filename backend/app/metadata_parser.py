@@ -12,12 +12,50 @@ _A1111_KV_RE = re.compile(r'([A-Za-z0-9_ \-/]+?):\s*("[^"]*"|[^,]+)(?:,\s*|$)')
 _WEIGHT_TAG_RE = re.compile(r"^\((.+?):([0-9]+(?:\.[0-9]+)?)\)$")
 
 
+_UNESCAPED_PAREN_RE = re.compile(r"(?<!\\)([()])")
+
+
+def _escape_prompt_parens(text: str) -> str:
+    """Escape unescaped literal parentheses inside a single tag so ComfyUI/A1111 won't treat them as 1.1x weights."""
+    return _UNESCAPED_PAREN_RE.sub(r"\\\1", text)
+
+
+def _unescape_prompt_parens(text: str) -> str:
+    return text.replace(r"\(", "(").replace(r"\)", ")")
+
+
+_EMOTICON_PAREN_PREFIXES = frozenset({
+    ":", ";", "=", ":-", ";-", "=-", ">:", ">;", ">:-", ">;-", "8", "8-", "^", ">",
+})
+
+
+def _is_emoticon_paren(text: str, idx: int) -> bool:
+    """Return True only when '(' or ')' at idx is a standalone emoticon token like ':(', ':)', '>:(', '8)'."""
+    if idx <= 0:
+        return False
+    # Right boundary: emoticon paren must end the token (followed by comma, whitespace, or end-of-string)
+    if idx + 1 < len(text) and text[idx + 1] not in ", \t":
+        return False
+    # Left boundary: extract token prefix from previous comma/whitespace to idx
+    start = idx - 1
+    while start > 0 and text[start - 1] not in ", \t":
+        start -= 1
+    return text[start:idx] in _EMOTICON_PAREN_PREFIXES
+
+
 def _has_outer_wrapping_parens(text: str) -> bool:
-    """Return True only when the leading '(' pairs directly with the trailing ')' across the whole string."""
+    """Return True only when the leading unescaped '(' pairs directly with the trailing unescaped ')'."""
     if len(text) < 3 or not (text.startswith("(") and text.endswith(")")):
         return False
     depth = 0
+    escaped = False
     for idx, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
         if ch == "(":
             depth += 1
         elif ch == ")":
@@ -31,15 +69,39 @@ def parse_weighted_prompt_tags(raw_prompt: str) -> list[dict[str, Any]]:
     """Split a Booru comma-separated prompt string into structured tags with weights."""
     if not raw_prompt or not raw_prompt.strip():
         return []
+    normalized = raw_prompt.replace("\r\n", "\n").replace("\n", ",")
+    # Match unescaped '(' and ')' with a stack so unbalanced emoticons like ':('
+    # (even when followed later by a weighted tag like '(smile:1.15)') never corrupt paren depth.
+    n = len(normalized)
+    escaped_flags = [False] * n
+    esc = False
+    for i, ch in enumerate(normalized):
+        if esc:
+            escaped_flags[i] = True
+            esc = False
+        elif ch == "\\":
+            esc = True
+
+    matched_parens = [False] * n
+    open_stack: list[int] = []
+    for i, ch in enumerate(normalized):
+        if escaped_flags[i] or (ch in ("(", ")") and _is_emoticon_paren(normalized, i)):
+            continue
+        if ch == "(":
+            open_stack.append(i)
+        elif ch == ")" and open_stack:
+            matched_parens[open_stack.pop()] = True
+            matched_parens[i] = True
+
     tokens: list[str] = []
     buf: list[str] = []
     depth = 0
-    for ch in raw_prompt.replace("\r\n", "\n").replace("\n", ","):
-        if ch == "(":
+    for i, ch in enumerate(normalized):
+        if matched_parens[i] and ch == "(":
             depth += 1
             buf.append(ch)
-        elif ch == ")":
-            depth = max(0, depth - 1)
+        elif matched_parens[i] and ch == ")":
+            depth -= 1
             buf.append(ch)
         elif ch == "," and depth == 0:
             part = "".join(buf).strip()
@@ -75,6 +137,7 @@ def parse_weighted_prompt_tags(raw_prompt: str) -> list[dict[str, Any]]:
                 weight *= 1.1
                 text = inner
 
+        text = _unescape_prompt_parens(text)
         text = re.sub(r"\s+", " ", text).strip()
         if not text:
             continue
@@ -98,12 +161,13 @@ def compose_prompt_string(
         text = str(item.get("text", "")).strip()
         if not text:
             continue
+        escaped = _escape_prompt_parens(text)
         weight = float(item.get("weight", 1.0))
         if abs(weight - 1.0) >= 0.01:
             w_str = f"{weight:.2f}".rstrip("0").rstrip(".")
-            parts.append(f"({text}:{w_str})")
+            parts.append(f"({escaped}:{w_str})")
         else:
-            parts.append(text)
+            parts.append(escaped)
     tag_str = ", ".join(parts)
     nat = natural_prompt.strip()
     if tag_str and nat:

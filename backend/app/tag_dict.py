@@ -224,6 +224,10 @@ class TagDictionary:
 
         return user_custom + builtin_meta + managed_present + builtin_rest
 
+    @property
+    def lock(self) -> threading.RLock:
+        return self._lock
+
     def _ensure_loaded(self) -> None:
         if self._loaded:
             return
@@ -261,16 +265,18 @@ class TagDictionary:
 
                     existing = by_key.get(tag_lower)
                     if existing is not None:
-                        # If a higher-priority source already provided a Chinese translation (or it's an artist tag
-                        # intentionally kept untranslated), skip lower-priority duplicates.
-                        if existing.zh or existing.category == 1 or not raw_zh:
-                            continue
-                        # Otherwise backfill empty Chinese translation from lower-priority source
-                        primary_zh, all_zh, parts_lower = _clean_zh(raw_zh)
-                        if not primary_zh:
-                            continue
                         merged_cat = existing.category if existing.category >= 0 else cat
                         merged_count = max(existing.post_count, post_count)
+                        need_zh_backfill = (not existing.zh) and (merged_cat != 1) and bool(raw_zh)
+                        need_meta_backfill = (merged_cat != existing.category) or (merged_count != existing.post_count)
+                        if not need_zh_backfill and not need_meta_backfill:
+                            continue
+
+                        if need_zh_backfill:
+                            primary_zh, all_zh, parts_lower = _clean_zh(raw_zh)
+                        else:
+                            primary_zh, all_zh, parts_lower = existing.zh, existing.zh_all, existing.zh_parts_lower
+
                         updated = DictEntry(
                             tag=existing.tag,
                             tag_lower=existing.tag_lower,
@@ -380,7 +386,7 @@ class TagDictionary:
     def lookup(self, text: str) -> str:
         """Return concise Chinese label for an English tag, or '' if not found."""
         self._ensure_loaded()
-        key = text.strip().lower()
+        key = text.strip().replace(r"\(", "(").replace(r"\)", ")").lower()
         if not key:
             return ""
         entry = self._by_key.get(key)
@@ -405,7 +411,7 @@ class TagDictionary:
         Ranked by: O(1) exact match -> prefix match -> substring match, tie-broken by Danbooru popularity.
         """
         self._ensure_loaded()
-        q = query.strip().lower()
+        q = query.strip().replace(r"\(", "(").replace(r"\)", ")").lower()
         if not q or not self._entries:
             return []
 
